@@ -1,42 +1,71 @@
 # Chat Companion Windows（伴聊助手）
 
-> 基于 [JevChat-Windows](https://github.com/jev-chat/jev-chat-windows)（MIT）深度二次开发，面向 Windows 桌面聊天窗口（微信 / KakaoTalk 等）的**无侵入侧边挂耳伴聊与本地个人 Agent 记忆同步工具**。
+<p align="center">
+  <img src="docs/promo/01-hero.png" width="100%" alt="Chat Companion Windows — 贴在聊天窗旁的无侵入 AI 伴聊与个人 Agent 记忆之眼" />
+</p>
 
-只通过 Windows Graphics Capture 截图 + 本地离线 OCR 读取当前可见聊天画面：**不 hook、不注入、不读聊天数据库、不解密、不碰进程内存；截图仅存内存不落盘、不上传；回复永远由用户手动确认发送。**
+<p align="center">
+  <strong>贴在 Windows 聊天窗口外缘的轻量 AI 伴聊与个人 Agent 本地记忆同步工具</strong><br />
+  不 hook · 不注入 · 不读数据库 · 截图仅驻内存 · 永远由你手动确认发送
+</p>
+
+> 面向微信、KakaoTalk 等桌面聊天窗口：通过 Windows Graphics Capture 截屏与本地离线 OCR 读取当前可见对话，在窗口旁提供低打扰的回复建议，并可按会话实时沉淀 UTF-8 JSONL 聊天记忆，无缝接入你的个人 AI Agent 或本地知识库。
 
 ---
 
-## 核心特性（相对上游的深度改造）
+## 设计与功能亮点
 
-### 1. 极简流线挂耳 + 歌词式建议条（告别常驻大窗口）
-- **44px 纤细蓝紫流线侧耳**：紧密贴合聊天窗口外缘（无遮挡、无强行置顶霸屏，Z 轴严格绑定在聊天窗口正上方一层，不压住贴图/截图工具），支持一键折叠成 16px 水滴拉耳，悬停丝滑展开。
-- **三键极简功能栏**：
-  - **伴聊**：按当前会话单独开关并**持久化记住上次状态**（关闭后立刻隐藏底部提示条且零 AI 调用；切回其他会话自动还原该会话设置）。
-  - **同步**：按当前会话一键启停本地 JSONL 旁路落盘，为你的个人 Agent 持续沉淀实时聊天记忆（全量保留，不受群聊降噪影响）。
-  - **设置**：有新版更新时仅右上角亮小红点提醒，平时零打扰。
-- **歌词式建议条（方案 D）**：默认精巧单行展示首选推荐，悬停或点击丝滑展开紧凑 3 条完整候选；窗口靠近屏幕底边或全屏最大化时自动换位，**绝不遮挡聊天输入框**。
-- **1.5px 蓝紫微光细框**：Win11 下关闭原生系统粗黄框，改绘与挂耳无缝衔接的极细蓝紫渐变框（设置中可随时一键关闭，挂耳框同步隐藏）。
-- **后台静默运行 + 单实例守护**：关闭设置窗仅隐藏不退出，常驻系统托盘；Windows 命名互斥体保证单实例运行，重复启动自动平滑接管。
+### 1. 贴边轻交互：不占屏、不挡字、记住每个对话的习惯
 
-### 2. 免 API Key 接入 6 大厂 CLI Agent + 自由搭配 API Key
-- **CLI Agent（免 API Key）**：内置 **Codex CLI / Claude Code / Gemini CLI / Qwen Code / OpenCode / Kimi CLI** 一键自动检测、一键安装、一键打开登录终端与测试连接；Windows 下自动注入系统代理并带子进程树回收防死锁。
-- **API Key 直连**：支持 DeepSeek、OpenRouter、OpenAI、Anthropic、Google Gemini、Moonshot、智谱、通义、硅基流动、OpenCode Go 及自定义 OpenAI / Anthropic 兼容接口；Key 仅存 Windows 注册表用户环境变量（`HKCU\Environment`），绝不落盘。
-- **独立「深度思考模式」与可选「判断 · Jev」**：起草大框内二选一清晰互斥，底部共享深度思考开关（同时打通 API `thinking` 与 Codex CLI `--effort`）；下方独立「判断 · Jev（可选）」开关，API / CLI 模式均可按需叠加情感判断与概率排序。
+<p align="center">
+  <img src="docs/promo/02-ux.png" width="100%" alt="贴边流线侧耳、歌词式建议条与按会话持久化开关" />
+</p>
 
-### 3. 实时口吻学习 + 群聊三道防噪护栏
-- **实时口吻学习（`app/persona.py`）**：当你未采纳 AI 建议而人工手打回复时，自动在本地记录 `(对方语境, 弃用建议, 你实际回复)` 对比纠偏样本与口吻画像（`persona.json`，不进 Git），越聊越像你本人，零额外 API 开销。
-- **群聊防噪与旁观搭话视角**：内置群聊噪点过滤（纯表情/单字/笑声不冲掉现有合理建议）、防抖合并与「待发建议软刷新」保护，并修正多人闲聊时的角色错位问题。
+- **44px 蓝紫流线侧耳**：紧贴聊天窗口外缘无缝展开，Z 轴严格绑定在聊天窗口正上方一层（不强行全局置顶，不压住截图/贴图工具）；点击箭头可折叠为 16px 水滴拉耳，悬停自动展开。
+- **歌词式建议条**：平时仅以单行胶囊显示首选推荐，鼠标悬停或点击展开全部 3 条完整候选；点击任意一条直接填入输入框，窗口贴底或全屏时自动换位，绝不遮挡输入区。
+- **按会话独立记忆**：挂耳上的 **「伴聊」** 与 **「同步」** 均按对话独立记忆开关并彻底解耦——关闭某对话伴聊后立刻隐藏底部提示且零 AI 调用，切回该对话自动沿用上次状态；同时仍可按需保持「同步」开启，静默记录聊天上下文。
+- **可选蓝紫微光细框**：Win11 下自动隐藏系统黄色采集框，改绘 1.5px 蓝紫渐变外框，可在设置页一键关闭（挂耳边框同步收隐）。
 
-### 4. 本地个人 Agent 记忆同步（JSONL）
-- 开启「同步」的会话会自动按 `<会话名>.jsonl` 追加写入自定义目录（默认 `%USERPROFILE%\JevChat-collected`），每行一条标准 UTF-8 JSON：
+---
+
+### 2. 双轨引擎：免 API Key 直连 6 大厂 CLI Agent，或 12 家 API Key 直连
+
+<p align="center">
+  <img src="docs/promo/03-cli-agents.png" width="100%" alt="CLI Agent 免 API Key 接入与 API Key 直连双轨模型架构" />
+</p>
+
+- **CLI Agent 免 Key 模式**：原生支持 **Codex CLI（OpenAI）/ Claude Code（Anthropic）/ Gemini CLI（Google）/ Qwen Code（阿里通义）/ OpenCode / Kimi CLI（月之暗面）**；设置页支持异步状态检测、一键安装、打开终端登录与测试连接，并自动读取 Windows 系统代理。
+- **API Key 直连模式**：内置 DeepSeek、OpenRouter、OpenAI、Anthropic、Google Gemini、Moonshot、智谱、通义、硅基流动、OpenCode Go 及自定义 OpenAI / Anthropic 兼容接口，Key 仅存 Windows 用户环境变量。
+- **共享深度思考与可选 Jev 情感裁判**：CLI 与 API 共享深度思考开关；下方独立提供 **「判断 · Jev」** 开关，可按需叠加意图分析、紧张度评估与候选概率排序。
+
+---
+
+### 3. 越聊越像你本人 × 个人 Agent 实时记忆之眼
+
+<p align="center">
+  <img src="docs/promo/04-memory-persona.png" width="100%" alt="实时口吻学习与本地 UTF-8 JSONL 个人 Agent 记忆通道" />
+</p>
+
+- **实时口吻学习**：当你未采纳建议而人工手打回复时，本地自动记录对比纠偏样本并提炼句长、标点、语气词等口吻画像（保存在本地 `persona.json`），零额外 API 费用，让后续推荐快速贴近你本人的真实表达。
+- **群聊防噪与旁观搭话视角**：内置群聊噪点过滤（纯表情/单字/笑声不冲掉现有合理建议）、防抖合并与「待发建议软刷新」保护，避免多人闲聊时的角色错位。
+- **本地 JSONL 记忆通道**：开启「同步」的会话会按 `<会话名>.jsonl` 实时追加写入自定义目录（默认 `%USERPROFILE%\JevChat-collected`），全量保留每条消息，零服务器直接喂给个人 AI Agent 或知识库：
   ```json
-  {"ts": "2026-12-29T13:21:40+08:00", "chat": "项目讨论群", "who": "her", "name": "同事A", "text": "下午三点对齐一下方案"}
+  {"ts": "2026-12-29T14:05:12+08:00", "chat": "产品设计协作群", "who": "her", "name": "林知夏", "text": "今天下班前定稿？确认完我把切图归档"}
   ```
-- 可直接接入 OpenClaw / Muse / MIBO 或任意个人 Agent 作为长期生活与工作上下文来源。
 
-### 5. 原生 Windows 窗框 + Apple HIG 设置页 + 主题跟随
-- 保留原生 Windows 标题栏与窗口控制按钮（随深浅色通过 DWM 自动同步），内部采用 Apple 语义色与 4 栏横向分标签布局。
-- 外观支持 **浅色 / 深色 / 跟随聊天窗**（根据聊天窗口底色亮度自动联动）。
+---
+
+### 4. 隐私与安全硬边界
+
+<p align="center">
+  <img src="docs/promo/05-privacy.png" width="100%" alt="五重隐私与安全架构边界" />
+</p>
+
+- **零 Hook 零注入**：仅通过 Windows Graphics Capture 截取自己可见的聊天窗口 + 离线 RapidOCR / Windows OCR，绝不 hook、不注入、不读数据库、不碰进程内存。
+- **截图仅驻内存**：画面帧全程只存于内存，不写磁盘、不进日志、不上传。
+- **永远手动发送**：点击建议只粘贴进输入框，绝不自动按回车或替你发送。
+- **密钥绝不落盘**：`JEV_API_KEY` 与 `LLM_API_KEY` 仅存 Windows 注册表用户环境变量（`HKCU\Environment`）；个人配置 `config.json` 与口吻库 `persona.json` 均不进 Git。
+- **原生体验与主题跟随**：保留 Windows 原生标题栏与系统托盘常驻，外观支持 **浅色 / 深色 / 跟随聊天窗** 自动切换。
 
 ---
 
@@ -47,7 +76,7 @@
 - **Python 3.10 – 3.12**（`rapidocr-onnxruntime 1.4.x` 要求 `<3.13`）
 - 任选其一模型驱动：本机已登录的 CLI Agent（如 Codex CLI），或任意大模型 API Key
 
-### 安装与运行
+### 安装与启动
 
 ```powershell
 git clone https://github.com/c-mikey/chat-companion-windows.git
@@ -57,29 +86,33 @@ python -m venv .venv
 .\.venv\Scripts\python.exe main.py
 ```
 
-安装完成后，日常可直接双击根目录下的 **`启动Jev伴聊.bat`** 无黑框后台启动。
-
-### 运行自测
-
-```powershell
-.\.venv\Scripts\python.exe tests\test_jev_redesign.py
-```
-
-### 本地打包（可选）
-
-```powershell
-.\build.bat
-```
+依赖安装完成后，日常可直接双击根目录下的 **`启动Jev伴聊.bat`** 无黑框后台运行（支持单实例守护与右下角系统托盘常驻）。
 
 ---
 
-## 隐私与安全硬约束
+## 使用说明
 
-1. **只读当前屏幕可见窗口**：基于 Windows Graphics Capture + 离线 RapidOCR / Windows OCR，绝不 hook、不注入、不读取聊天数据库或进程内存。
-2. **帧画面仅驻内存**：截屏 numpy 帧全程不写磁盘、不进日志、不上传。
-3. **发送永远手动**：点击建议仅填入输入框，绝不自动按回车或触发发送。
-4. **密钥不落代码与配置文件**：`JEV_API_KEY`、`LLM_API_KEY` 仅存用户环境变量；个人配置 `config.json` 与口吻库 `persona.json` 均在 `.gitignore` 中排除。
-5. **静默期零调用**：仅在开启伴聊的会话收到对方新消息时调用模型；支持按会话静音和全局暂停。
+1. **配置模型引擎**：点击挂耳上的 **「设置」→「模型与 Agent」**：
+   - 使用 **CLI Agent（免 Key）**：点击「自动检测并连接」自动绑定本机已登录 Agent，或选择任意卡片一键安装并登录；
+   - 使用 **API Key 直连**：切换到 API Key 卡片，选择服务商、填入密钥与模型后保存。
+2. **日常伴聊**：
+   - 打开微信或 KakaoTalk 对话窗口，挂耳自动贴靠窗口外缘；
+   - 收到对方新消息后，窗口下方自动出现单行推荐，点击直接填入输入框（发送永远由你确认），悬停或点击 `3条 ▾` 查看全部候选；
+   - 点击挂耳 **「伴聊」** 可按当前对话随时开启或关闭，并自动记住该对话的默认状态。
+3. **开启聊天记录本地同步**：
+   - 点击挂耳 **「同步」** 开启当前会话落盘，在 **「设置」→「同步与记录」** 可自定义目标文件夹并查看已开启同步的会话列表。
+4. **全局暂停与退出**：
+   - 右键挂耳或右下角系统托盘图标，可随时「暂停全局采集」或「退出」程序；直接关闭设置窗口仅隐藏界面，保持后台静默运行。
+
+### 运行自测与本地打包
+
+```powershell
+# 运行全链路自动化测试
+.\.venv\Scripts\python.exe tests\test_jev_redesign.py
+
+# 本地打包为独立可执行目录（dist\jev-chat-windows\）
+.\build.bat
+```
 
 ---
 
@@ -93,7 +126,7 @@ app/
   ocr.py                离线 RapidOCR / Windows OCR 识别、气泡归属与去重
   worker.py             独立采集与 OCR 子进程 + 聊天窗底色主题探测
   overlay.py            44px 蓝紫流线侧耳、1.5px 渐变微光框、歌词建议条与托盘
-  settings_win.py       原生 Windows 标题栏 + Apple HIG 4 标签设置窗
+  settings_win.py       原生 Windows 标题栏 + Apple 风格 4 标签设置窗
   window_track.py       DWM 精确贴边、Z 轴图层绑定与全场景边界自适应
   collector.py          按会话 UTF-8 JSONL 旁路落盘引擎（支持自定义目录）
   persona.py            本地实时口吻学习与对比纠偏引擎
@@ -101,19 +134,19 @@ app/
   settings.py           配置持久化（config.json）与环境变量密钥读写
   fill.py               剪贴板填入输入框（绝不自动发送）
 core/
-  cli_agents.py         6 大厂 CLI Agent 探测、安装、系统代理注入与进程树防死锁
+  cli_agents.py         6 大厂 CLI Agent 探测、安装、代理注入与可靠子进程管理
   engine.py             分析调度：支持 CLI/API 极速并行与可选 Jev 判断排序
   draft.py              反 AI 味起草提示词、群聊旁观视角与噪点过滤
   llm.py / providers.py 多协议官方 SDK 适配层
   jev_client.py         可选 Jev 情感判断与候选打分客户端
-tests/
-  test_jev_redesign.py  全链路回归自测套件
+docs/promo/             产品宣传页与高清宣传海报素材
+tests/                  全链路回归测试套件
 ```
 
 ---
 
 ## 致谢与许可
 
-- 本项目基于 [JevChat-Windows](https://github.com/jev-chat/jev-chat-windows)（MIT）二次开发，上游判断内核与题目口径源于 [Finderchangchang/jev-chat-JARVIS](https://github.com/Finderchangchang/jev-chat-JARVIS)。
-- 本项目自身代码沿用 [MIT License](LICENSE) 开源，第三方依赖许可与商用说明请查阅 [NOTICE](NOTICE)（注意 `PySide6-Fluent-Widgets` 为 GPLv3，发布包商用需遵循其许可要求）。
-- 请仅用于自己设备上、自己有权查看的聊天窗口，并遵守相关软件使用条款与法律法规。
+- 本项目基于 [JevChat-Windows](https://github.com/jev-chat/jev-chat-windows)（MIT）二次开发，判断内核与题目口径源于 [Finderchangchang/jev-chat-JARVIS](https://github.com/Finderchangchang/jev-chat-JARVIS)。
+- 本项目自身代码沿用 [MIT License](LICENSE) 开源，第三方依赖许可与商用说明请参阅 [NOTICE](NOTICE)（其中 `PySide6-Fluent-Widgets` 为 GPLv3，发布包商用需遵循其许可协议）。
+- 请仅用于自己设备上、自己有权查看的聊天窗口，并遵守相关软件使用条款与当地法律法规。

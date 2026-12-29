@@ -1,0 +1,1605 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Chat Companion Windows — 产品宣传页</title>
+<style>
+  *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+  :root {
+    --brand-blue: #3b82f6;
+    --brand-indigo: #6366f1;
+    --brand-purple: #a855f7;
+    --brand-grad: linear-gradient(135deg, #3b82f6 0%, #6366f1 52%, #a855f7 100%);
+    --brand-grad-soft: linear-gradient(135deg, rgba(59,130,246,.16) 0%, rgba(99,102,241,.16) 52%, rgba(168,85,247,.16) 100%);
+    --apple-green: #34c759;
+    --wechat-green: #95ec69;
+    --ink-dark: #111827;
+    --ink-muted: #6b7280;
+    --ink-light: #f8fafc;
+    --ink-light-sub: #94a3b8;
+    --font-ui: "SF Pro Display", "SF Pro Text", "PingFang SC", "Microsoft YaHei UI", "Segoe UI", system-ui, -apple-system, sans-serif;
+    --font-code: "JetBrains Mono", "Cascadia Code", "Consolas", monospace;
+  }
+
+  body {
+    font-family: var(--font-ui);
+    -webkit-font-smoothing: antialiased;
+    color: var(--foreground, #1d1d1f);
+  }
+
+  .promo-deck {
+    width: 100%;
+    max-width: 1080px;
+    margin: 0 auto;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+  }
+
+  /* 顶部极简切换条 */
+  .deck-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 2px 2px 0;
+    flex-wrap: nowrap;
+  }
+  .deck-tabs {
+    display: flex;
+    align-items: center;
+    gap: 3px;
+    padding: 3px;
+    border-radius: 10px;
+    background: var(--secondary, rgba(120,120,128,0.12));
+    border: 1px solid var(--border, rgba(120,120,128,0.16));
+  }
+  .deck-tab {
+    appearance: none;
+    border: none;
+    background: transparent;
+    color: var(--muted-foreground, #6b7280);
+    font-family: inherit;
+    font-size: 10.5px;
+    font-weight: 500;
+    padding: 3.5px 7.5px;
+    border-radius: 7px;
+    cursor: pointer;
+    transition: all 0.16s ease;
+    white-space: nowrap;
+  }
+  .deck-tab:hover {
+    color: var(--foreground, #111827);
+  }
+  .deck-tab.active {
+    background: var(--card, #ffffff);
+    color: var(--foreground, #111827);
+    font-weight: 600;
+    box-shadow: 0 1px 3px rgba(0,0,0,0.08);
+  }
+  .deck-badge {
+    font-size: 10.5px;
+    color: var(--muted-foreground, #6b7280);
+    letter-spacing: 0.02em;
+  }
+
+  /* 单张海报基础框架（电影宽屏 1.9:1 精工比例，712px 下约 372px 高） */
+  .poster {
+    position: relative;
+    width: 100%;
+    border-radius: 18px;
+    overflow: hidden;
+    padding: 21px 24px;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    border: 1px solid rgba(255,255,255,0.08);
+    box-shadow: 0 14px 36px -14px rgba(15, 23, 42, 0.24);
+  }
+  .poster.hidden { display: none; }
+
+  .poster-dark {
+    background:
+      radial-gradient(620px 320px at 84% 16%, rgba(99, 102, 241, 0.26), transparent 64%),
+      radial-gradient(480px 280px at 14% 92%, rgba(59, 130, 246, 0.18), transparent 62%),
+      linear-gradient(155deg, #0b0e17 0%, #111625 56%, #0d111c 100%);
+    color: #f8fafc;
+    border-color: rgba(148, 163, 184, 0.16);
+  }
+
+  .poster-light {
+    background:
+      radial-gradient(560px 260px at 92% 8%, rgba(99, 102, 241, 0.09), transparent 65%),
+      radial-gradient(460px 240px at 6% 96%, rgba(59, 130, 246, 0.08), transparent 65%),
+      linear-gradient(160deg, #fbfbfd 0%, #f3f5fa 100%);
+    color: #111827;
+    border-color: rgba(15, 23, 42, 0.09);
+  }
+
+  /* 极细点阵装饰 */
+  .poster-grid::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    background-image: radial-gradient(rgba(148, 163, 184, 0.14) 1px, transparent 1px);
+    background-size: 20px 20px;
+    mask-image: linear-gradient(180deg, rgba(0,0,0,0.45), transparent 85%);
+    pointer-events: none;
+  }
+
+  .eyebrow {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 10px;
+    font-weight: 600;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    padding: 3px 9px;
+    border-radius: 999px;
+    width: fit-content;
+  }
+  .eyebrow-dark {
+    background: rgba(99, 102, 241, 0.18);
+    color: #c7d2fe;
+    border: 1px solid rgba(129, 140, 248, 0.28);
+  }
+  .eyebrow-light {
+    background: rgba(99, 102, 241, 0.10);
+    color: #4f46e5;
+    border: 1px solid rgba(99, 102, 241, 0.18);
+  }
+  .eyebrow-dot {
+    width: 5px;
+    height: 5px;
+    border-radius: 50%;
+    background: var(--brand-grad);
+  }
+
+  .grad-text {
+    background: linear-gradient(95deg, #60a5fa 0%, #818cf8 48%, #c084fc 100%);
+    -webkit-background-clip: text;
+    background-clip: text;
+    color: transparent;
+  }
+  .grad-text-light {
+    background: linear-gradient(95deg, #2563eb 0%, #4f46e5 52%, #9333ea 100%);
+    -webkit-background-clip: text;
+    background-clip: text;
+    color: transparent;
+  }
+
+  .p-head {
+    display: flex;
+    align-items: flex-end;
+    justify-content: space-between;
+    gap: 14px;
+    margin-bottom: 14px;
+    position: relative;
+    z-index: 2;
+  }
+  .p-title {
+    font-size: 20px;
+    font-weight: 700;
+    line-height: 1.24;
+    letter-spacing: -0.02em;
+    margin-top: 6px;
+  }
+  .p-sub {
+    font-size: 11.5px;
+    line-height: 1.5;
+    margin-top: 4px;
+  }
+  .poster-dark .p-sub { color: #94a3b8; }
+  .poster-light .p-sub { color: #64748b; }
+
+  .p-index {
+    font-family: var(--font-code);
+    font-size: 10.5px;
+    opacity: 0.45;
+    white-space: nowrap;
+    padding-bottom: 2px;
+  }
+
+  /* ==================== 海报 01：主视觉 Hero ==================== */
+  .hero-wrap {
+    display: grid;
+    grid-template-columns: 0.94fr 1.26fr;
+    gap: 18px;
+    align-items: center;
+    position: relative;
+    z-index: 2;
+    min-height: 292px;
+  }
+  .hero-left {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+  .hero-brand {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+  }
+  .brand-mark {
+    width: 28px;
+    height: 28px;
+    border-radius: 8px;
+    background: var(--brand-grad);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    box-shadow: 0 6px 18px rgba(99, 102, 241, 0.42);
+    flex-shrink: 0;
+  }
+  .brand-name {
+    font-size: 12.5px;
+    font-weight: 600;
+    color: #e2e8f0;
+    letter-spacing: -0.01em;
+  }
+  .brand-ver {
+    font-size: 10px;
+    color: #94a3b8;
+    font-family: var(--font-code);
+    margin-left: 4px;
+  }
+  .hero-h1 {
+    font-size: 27px;
+    font-weight: 700;
+    line-height: 1.18;
+    letter-spacing: -0.03em;
+    color: #ffffff;
+  }
+  .hero-desc {
+    font-size: 11.8px;
+    line-height: 1.62;
+    color: #94a3b8;
+  }
+  .hero-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-top: 2px;
+  }
+  .hero-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 10.5px;
+    color: #cbd5e1;
+    background: rgba(255,255,255,0.06);
+    border: 1px solid rgba(255,255,255,0.10);
+    padding: 4px 8.5px;
+    border-radius: 8px;
+  }
+  .hero-chip .dot-g { width: 5.5px; height: 5.5px; border-radius: 50%; background: #34c759; }
+  .hero-chip .dot-b { width: 5.5px; height: 5.5px; border-radius: 50%; background: #60a5fa; }
+  .hero-chip .dot-p { width: 5.5px; height: 5.5px; border-radius: 50%; background: #c084fc; }
+
+  .hero-foot-meta {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    padding-top: 7px;
+    border-top: 1px solid rgba(255,255,255,0.08);
+    font-size: 9.6px;
+    color: #64748b;
+    white-space: nowrap;
+  }
+
+  /* 右侧高精脱敏微信窗口 + 蓝紫微光框 + 真实比例纤细流线挂耳 + 歌词条 */
+  .stage-mock {
+    position: relative;
+    padding: 0 21px 38px 0;
+  }
+  .chat-frame-glow {
+    position: relative;
+    border-radius: 10px;
+    padding: 1.5px;
+    background: var(--brand-grad);
+    box-shadow: 0 20px 44px -10px rgba(0,0,0,0.58), 0 0 26px rgba(99,102,241,0.22);
+  }
+  .chat-win {
+    background: #f5f5f5;
+    border-radius: 8.5px;
+    overflow: hidden;
+    display: grid;
+    grid-template-columns: 26px 96px 1fr;
+    height: 246px;
+    color: #1f2937;
+  }
+  .wx-nav {
+    background: #e9eaee;
+    border-right: 1px solid #e2e4e8;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    padding: 10px 0;
+    gap: 11px;
+  }
+  .wx-avatar {
+    width: 17px;
+    height: 17px;
+    border-radius: 4px;
+    background: linear-gradient(135deg, #60a5fa, #818cf8);
+  }
+  .wx-nav-ico {
+    width: 11px;
+    height: 11px;
+    border-radius: 3px;
+    background: #cbd5e1;
+  }
+  .wx-nav-ico.on { background: #07c160; }
+
+  .wx-list {
+    background: #f7f7f8;
+    border-right: 1px solid #e5e7eb;
+    padding: 7px 5px;
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+  .wx-search {
+    height: 15px;
+    border-radius: 4px;
+    background: #ebedf0;
+    margin-bottom: 4px;
+    display: flex;
+    align-items: center;
+    padding: 0 5px;
+    font-size: 7.5px;
+    color: #9ca3af;
+  }
+  .wx-item {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    padding: 4.5px 4px;
+    border-radius: 5px;
+  }
+  .wx-item.active {
+    background: #e2e8f0;
+  }
+  .wx-av {
+    width: 18px;
+    height: 18px;
+    border-radius: 4px;
+    flex-shrink: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 8px;
+    font-weight: 700;
+    color: #fff;
+  }
+  .wx-meta { min-width: 0; flex: 1; }
+  .wx-name {
+    font-size: 8.2px;
+    font-weight: 600;
+    color: #1f2937;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .wx-prev {
+    font-size: 7px;
+    color: #9ca3af;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    margin-top: 1px;
+  }
+
+  .wx-main {
+    display: flex;
+    flex-direction: column;
+    background: #f3f4f6;
+  }
+  .wx-top {
+    height: 25px;
+    padding: 0 9px;
+    border-bottom: 1px solid #e5e7eb;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 8.8px;
+    font-weight: 600;
+    color: #111827;
+    background: #f7f7f8;
+  }
+  .wx-winbtns {
+    display: flex;
+    gap: 6px;
+    color: #9ca3af;
+    font-size: 8px;
+  }
+  .wx-msgs {
+    flex: 1;
+    padding: 7px 9px;
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    overflow: hidden;
+  }
+  .msg-row {
+    display: flex;
+    align-items: flex-start;
+    gap: 5px;
+  }
+  .msg-row.me { flex-direction: row-reverse; }
+  .msg-av {
+    width: 15px;
+    height: 15px;
+    border-radius: 3.5px;
+    flex-shrink: 0;
+    font-size: 7px;
+    font-weight: 700;
+    color: #fff;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .msg-col { max-width: 82%; }
+  .msg-sender {
+    font-size: 6.5px;
+    color: #9ca3af;
+    margin-bottom: 1px;
+  }
+  .bubble {
+    font-size: 7.6px;
+    line-height: 1.38;
+    padding: 3.8px 6.5px;
+    border-radius: 4.5px;
+    background: #ffffff;
+    color: #1f2937;
+    box-shadow: 0 1px 1px rgba(0,0,0,0.03);
+  }
+  .msg-row.me .bubble {
+    background: #95ec69;
+    color: #111827;
+  }
+  .wx-input {
+    height: 32px;
+    flex-shrink: 0;
+    border-top: 1px solid #e5e7eb;
+    background: #f7f7f8;
+    padding: 5px 9px;
+    display: flex;
+    align-items: flex-end;
+    justify-content: space-between;
+  }
+  .wx-cursor {
+    font-size: 7.2px;
+    color: #9ca3af;
+  }
+  .wx-send {
+    font-size: 7px;
+    padding: 1.5px 7px;
+    border-radius: 3px;
+    background: #e5e7eb;
+    color: #6b7280;
+  }
+
+  /* 真实比例 44px 纤细流线侧耳（高约窗口 43%，宽约 22px，靠上优雅贴合，无缝消竖线） */
+  .ear-attached {
+    position: absolute;
+    top: 26px;
+    right: 1px;
+    width: 22px;
+    height: 106px;
+    z-index: 5;
+  }
+
+  /* 底部歌词式建议条（精准对齐右侧聊天主区下方） */
+  .lyrics-float {
+    position: absolute;
+    left: 106px;
+    right: 26px;
+    bottom: 4px;
+    background: rgba(255, 255, 255, 0.97);
+    border: 1px solid rgba(99, 102, 241, 0.34);
+    border-radius: 999px;
+    padding: 4.5px 6px 4.5px 7px;
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    box-shadow: 0 10px 24px -6px rgba(15, 23, 42, 0.38), 0 0 0 1px rgba(255,255,255,0.6) inset;
+    z-index: 6;
+  }
+  .lrc-badge {
+    background: rgba(7, 193, 96, 0.14);
+    color: #059669;
+    font-size: 7.8px;
+    font-weight: 600;
+    padding: 2px 6px;
+    border-radius: 999px;
+    white-space: nowrap;
+  }
+  .lrc-text {
+    flex: 1;
+    font-size: 8.6px;
+    color: #111827;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .lrc-pill {
+    font-size: 7.6px;
+    color: #6b7280;
+    background: rgba(15, 23, 42, 0.06);
+    padding: 2px 5.5px;
+    border-radius: 999px;
+    white-space: nowrap;
+  }
+
+  /* ==================== 海报 02：贴边交互三联精析 ==================== */
+  .tri-grid {
+    display: grid;
+    grid-template-columns: 0.88fr 1.24fr 0.96fr;
+    gap: 11px;
+    position: relative;
+    z-index: 2;
+  }
+  .ux-card {
+    background: #ffffff;
+    border: 1px solid rgba(15, 23, 42, 0.08);
+    border-radius: 13px;
+    padding: 13px 13px 12px;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    gap: 10px;
+    box-shadow: 0 6px 20px -10px rgba(15, 23, 42, 0.10);
+  }
+  .ux-kicker {
+    font-size: 9.5px;
+    font-weight: 600;
+    color: #6366f1;
+    letter-spacing: 0.02em;
+  }
+  .ux-title {
+    font-size: 13px;
+    font-weight: 700;
+    color: #111827;
+    margin-top: 2px;
+  }
+  .ux-desc {
+    font-size: 10.2px;
+    line-height: 1.48;
+    color: #64748b;
+  }
+  .ear-compare {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 14px;
+    padding: 6px 4px;
+    background: #f8fafc;
+    border-radius: 10px;
+    border: 1px dashed rgba(99,102,241,0.22);
+    min-height: 122px;
+  }
+  .dim-tag {
+    font-family: var(--font-code);
+    font-size: 9px;
+    color: #6366f1;
+    background: rgba(99,102,241,0.09);
+    padding: 2px 5.5px;
+    border-radius: 5px;
+    text-align: center;
+    margin-top: 4px;
+  }
+
+  /* 展开 3 条 Popover 卡片 */
+  .popover-mock {
+    background: #ffffff;
+    border: 1px solid rgba(99, 102, 241, 0.24);
+    border-radius: 11px;
+    padding: 7px 8px;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    box-shadow: 0 8px 20px -8px rgba(79, 70, 229, 0.18);
+  }
+  .pop-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 8.5px;
+    color: #94a3b8;
+    padding: 0 2px 2px;
+  }
+  .cand-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 5px 7px;
+    border-radius: 8px;
+    font-size: 9.2px;
+    color: #374151;
+  }
+  .cand-row.best {
+    background: rgba(59, 130, 246, 0.09);
+    color: #111827;
+    font-weight: 500;
+  }
+  .cand-tag {
+    font-size: 8px;
+    font-weight: 600;
+    color: #94a3b8;
+    white-space: nowrap;
+  }
+  .cand-row.best .cand-tag { color: #2563eb; }
+  .cand-msg { flex: 1; line-height: 1.35; }
+  .cand-copy {
+    width: 15px;
+    height: 15px;
+    border-radius: 4px;
+    border: 1px solid rgba(15,23,42,0.10);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    color: #94a3b8;
+    flex-shrink: 0;
+  }
+
+  /* 按对话记住开关对比 */
+  .sess-list {
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+  }
+  .sess-item {
+    background: #f8fafc;
+    border: 1px solid rgba(15,23,42,0.07);
+    border-radius: 9px;
+    padding: 7px 9px;
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+  .sess-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 10px;
+    font-weight: 600;
+    color: #1e293b;
+  }
+  .sess-pills {
+    display: flex;
+    gap: 5px;
+    flex-wrap: wrap;
+  }
+  .sp {
+    font-size: 8.5px;
+    font-weight: 600;
+    padding: 2px 6.5px;
+    border-radius: 999px;
+  }
+  .sp-on { background: rgba(59,130,246,0.12); color: #2563eb; }
+  .sp-sync { background: rgba(52,199,89,0.15); color: #15803d; }
+  .sp-off { background: rgba(100,116,139,0.13); color: #64748b; text-decoration: line-through; }
+
+  /* ==================== 海报 03：6 大厂 CLI Agent ==================== */
+  .cli-layout {
+    display: grid;
+    grid-template-columns: 0.96fr 1.24fr;
+    gap: 16px;
+    align-items: stretch;
+    position: relative;
+    z-index: 2;
+  }
+  .mode-stack {
+    background: rgba(255,255,255,0.04);
+    border: 1px solid rgba(255,255,255,0.10);
+    border-radius: 13px;
+    padding: 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+  }
+  .acc-box {
+    border-radius: 9px;
+    padding: 8px 10px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .acc-box.active {
+    background: rgba(59, 130, 246, 0.14);
+    border: 1.5px solid rgba(96, 165, 250, 0.72);
+  }
+  .acc-box.idle {
+    background: rgba(255,255,255,0.03);
+    border: 1px solid rgba(255,255,255,0.08);
+    opacity: 0.82;
+  }
+  .acc-left { display: flex; align-items: center; gap: 7px; }
+  .radio-on {
+    width: 13px; height: 13px; border-radius: 50%;
+    background: #3b82f6;
+    display: flex; align-items: center; justify-content: center;
+    flex-shrink: 0;
+  }
+  .radio-on::after { content: ""; width: 4.5px; height: 4.5px; border-radius: 50%; background: #fff; }
+  .radio-off {
+    width: 13px; height: 13px; border-radius: 50%;
+    border: 1.5px solid rgba(148,163,184,0.45);
+    flex-shrink: 0;
+  }
+  .acc-name { font-size: 11px; font-weight: 600; color: #f8fafc; }
+  .acc-sub { font-size: 9px; color: #94a3b8; margin-top: 1px; }
+  .live-chip {
+    font-size: 8.5px;
+    font-weight: 600;
+    padding: 2px 7px;
+    border-radius: 999px;
+    background: rgba(52,199,89,0.22);
+    color: #4ade80;
+    white-space: nowrap;
+  }
+  .idle-chip {
+    font-size: 8.5px;
+    padding: 2px 7px;
+    border-radius: 999px;
+    background: rgba(148,163,184,0.14);
+    color: #94a3b8;
+    white-space: nowrap;
+  }
+  .shared-row {
+    background: rgba(255,255,255,0.05);
+    border: 1px solid rgba(255,255,255,0.09);
+    border-radius: 9px;
+    padding: 7px 10px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+  .mini-switch {
+    width: 28px;
+    height: 16px;
+    border-radius: 999px;
+    background: #34c759;
+    position: relative;
+    flex-shrink: 0;
+  }
+  .mini-switch::after {
+    content: "";
+    position: absolute;
+    right: 2px;
+    top: 2px;
+    width: 12px;
+    height: 12px;
+    border-radius: 50%;
+    background: #fff;
+  }
+
+  .cli-right {
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    gap: 9px;
+  }
+  .agent-grid {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 7px;
+  }
+  .agent-card {
+    background: rgba(255,255,255,0.05);
+    border: 1px solid rgba(255,255,255,0.10);
+    border-radius: 10px;
+    padding: 8px 9px 7px;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .agent-card.selected {
+    background: rgba(59, 130, 246, 0.16);
+    border-color: rgba(96, 165, 250, 0.78);
+    box-shadow: 0 0 18px rgba(59,130,246,0.22);
+  }
+  .agent-top {
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+  }
+  .agent-title { font-size: 10.8px; font-weight: 600; color: #f8fafc; white-space: nowrap; }
+  .agent-vendor { font-size: 8.6px; color: #94a3b8; white-space: nowrap; }
+  .agent-st {
+    display: flex;
+    align-items: center;
+    gap: 4.5px;
+    font-size: 8.6px;
+    color: #94a3b8;
+    margin-top: 4px;
+    white-space: nowrap;
+  }
+  .agent-st .d { width: 5px; height: 5px; border-radius: 50%; }
+  .agent-st.ok { color: #4ade80; }
+  .agent-st.ok .d { background: #34c759; }
+  .agent-st.wait { color: #60a5fa; }
+  .agent-st.wait .d { background: #3b82f6; }
+  .agent-st.none .d { background: #64748b; }
+
+  .cli-features {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 7px;
+  }
+  .cf-pill {
+    background: rgba(255,255,255,0.04);
+    border: 1px solid rgba(255,255,255,0.08);
+    border-radius: 9px;
+    padding: 7px 9px;
+  }
+  .cf-t { font-size: 10px; font-weight: 600; color: #e2e8f0; }
+  .cf-s { font-size: 8.8px; color: #94a3b8; margin-top: 2px; line-height: 1.35; }
+
+  /* ==================== 海报 04：实时口吻学习 × 本地 JSONL 记忆 ==================== */
+  .dual-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 13px;
+    position: relative;
+    z-index: 2;
+  }
+  .panel-card {
+    background: #ffffff;
+    border: 1px solid rgba(15, 23, 42, 0.08);
+    border-radius: 13px;
+    padding: 13px 14px;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    gap: 9px;
+    box-shadow: 0 8px 24px -12px rgba(15, 23, 42, 0.10);
+  }
+  .diff-pair {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .diff-box {
+    border-radius: 8px;
+    padding: 7px 9px;
+    font-size: 9.8px;
+    line-height: 1.4;
+  }
+  .diff-bad {
+    background: rgba(239, 68, 68, 0.06);
+    border: 1px solid rgba(239, 68, 68, 0.16);
+    color: #991b1b;
+  }
+  .diff-good {
+    background: rgba(16, 185, 129, 0.08);
+    border: 1px solid rgba(16, 185, 129, 0.22);
+    color: #065f46;
+  }
+  .diff-tag {
+    display: inline-block;
+    font-size: 8.2px;
+    font-weight: 700;
+    margin-bottom: 2px;
+    letter-spacing: 0.02em;
+  }
+  .persona-tags {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+  }
+  .p-tag {
+    font-size: 8.8px;
+    font-weight: 600;
+    color: #4f46e5;
+    background: rgba(99, 102, 241, 0.09);
+    padding: 3px 7px;
+    border-radius: 999px;
+  }
+
+  .jsonl-box {
+    background: #0f172a;
+    border-radius: 9px;
+    padding: 9px 10px;
+    font-family: var(--font-code);
+    font-size: 8.5px;
+    line-height: 1.58;
+    color: #cbd5e1;
+    overflow: hidden;
+  }
+  .jsonl-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 8.2px;
+    color: #94a3b8;
+    padding-bottom: 5px;
+    margin-bottom: 5px;
+    border-bottom: 1px solid rgba(148,163,184,0.16);
+  }
+  .jk { color: #93c5fd; }
+  .js { color: #86efac; }
+  .jt { color: #c4b5fd; }
+
+  .agent-pipe {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    background: #f8fafc;
+    border: 1px solid rgba(99,102,241,0.16);
+    border-radius: 9px;
+    padding: 7px 9px;
+    font-size: 9.2px;
+    font-weight: 600;
+    color: #334155;
+  }
+  .pipe-node {
+    padding: 3px 7px;
+    border-radius: 6px;
+    background: #ffffff;
+    border: 1px solid rgba(15,23,42,0.08);
+    white-space: nowrap;
+  }
+  .pipe-node.accent {
+    background: var(--brand-grad);
+    color: #ffffff;
+    border: none;
+  }
+  .pipe-arrow { color: #6366f1; font-weight: 700; }
+
+  /* ==================== 海报 05：隐私宣言与开源名片 ==================== */
+  .shield-grid {
+    display: grid;
+    grid-template-columns: repeat(5, 1fr);
+    gap: 8px;
+    position: relative;
+    z-index: 2;
+  }
+  .shield-tile {
+    background: rgba(255,255,255,0.045);
+    border: 1px solid rgba(255,255,255,0.10);
+    border-radius: 12px;
+    padding: 12px 10px 11px;
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+  }
+  .shield-ico {
+    width: 26px;
+    height: 26px;
+    border-radius: 7.5px;
+    background: var(--brand-grad-soft);
+    border: 1px solid rgba(129, 140, 248, 0.28);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    color: #a5b4fc;
+  }
+  .shield-t {
+    font-size: 11px;
+    font-weight: 600;
+    color: #f8fafc;
+    line-height: 1.3;
+  }
+  .shield-s {
+    font-size: 9.2px;
+    color: #94a3b8;
+    line-height: 1.45;
+  }
+
+  .oss-footer {
+    margin-top: 14px;
+    padding-top: 12px;
+    border-top: 1px solid rgba(255,255,255,0.10);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    position: relative;
+    z-index: 2;
+    flex-wrap: wrap;
+  }
+  .oss-repo {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-family: var(--font-code);
+    font-size: 10.8px;
+    color: #e2e8f0;
+  }
+  .oss-tags {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 9.8px;
+    color: #94a3b8;
+  }
+  .oss-pill {
+    padding: 2.5px 8px;
+    border-radius: 999px;
+    background: rgba(255,255,255,0.07);
+    border: 1px solid rgba(255,255,255,0.10);
+    color: #cbd5e1;
+  }
+
+  body.export-mode {
+    background: transparent !important;
+    padding: 0 !important;
+    margin: 0 !important;
+  }
+  body.export-mode .deck-bar { display: none !important; }
+  body.export-mode .promo-deck { max-width: 728px; margin: 0; gap: 0; padding: 12px; }
+  body.export-mode .poster { box-shadow: none; }
+
+  @media (max-width: 640px) {
+    .poster { padding: 18px 16px; }
+    .hero-wrap, .tri-grid, .cli-layout, .dual-grid { grid-template-columns: 1fr; }
+    .shield-grid { grid-template-columns: repeat(2, 1fr); }
+    .stage-mock { padding: 0 34px 44px 0; }
+  }
+</style>
+</head>
+<body>
+<div class="promo-deck">
+
+  <!-- 顶部极简导航：支持全部 5 屏连览或单屏精赏 -->
+  <div class="deck-bar">
+    <div class="deck-tabs" role="tablist" aria-label="产品宣传页导航">
+      <button class="deck-tab active" data-filter="all">全部 5 屏</button>
+      <button class="deck-tab" data-filter="p1">01 主视觉</button>
+      <button class="deck-tab" data-filter="p2">02 贴边交互</button>
+      <button class="deck-tab" data-filter="p3">03 CLI Agent</button>
+      <button class="deck-tab" data-filter="p4">04 记忆与学习</button>
+      <button class="deck-tab" data-filter="p5">05 隐私边界</button>
+    </div>
+    <span class="deck-badge">Chat Companion · Windows</span>
+  </div>
+
+  <!-- ==================== 01 主视觉 Hero ==================== -->
+  <section class="poster poster-dark poster-grid" data-slide="p1">
+    <div class="hero-wrap">
+      <div class="hero-left">
+        <div class="hero-brand">
+          <div class="brand-mark">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="3" y="4" width="18" height="13" rx="4" />
+              <path d="M8 17l-3 3v-3" />
+              <circle cx="9" cy="10.5" r="1" fill="#fff" stroke="none" />
+              <circle cx="12" cy="10.5" r="1" fill="#fff" stroke="none" />
+              <circle cx="15" cy="10.5" r="1" fill="#fff" stroke="none" />
+            </svg>
+          </div>
+          <span class="brand-name">Chat Companion</span>
+          <span class="brand-ver">Windows · MIT</span>
+        </div>
+
+        <h1 class="hero-h1">贴在聊天窗旁<br /><span class="grad-text">轻到几乎隐形</span></h1>
+
+        <p class="hero-desc">
+          告别占屏大窗口。44px 蓝紫流线侧耳与歌词式建议条紧贴聊天窗外缘，实时给出像你本人的回复建议，并静默沉淀个人 Agent 记忆。
+        </p>
+
+        <div class="hero-chips">
+          <span class="hero-chip"><span class="dot-g"></span>离线 OCR · 零侵入</span>
+          <span class="hero-chip"><span class="dot-b"></span>6 大厂 CLI 免 Key</span>
+          <span class="hero-chip"><span class="dot-p"></span>永远手动发送</span>
+        </div>
+
+        <div class="hero-foot-meta">
+          <span>Win 10/11</span>
+          <span>·</span>
+          <span>微信 / KakaoTalk</span>
+          <span>·</span>
+          <span>本地 JSONL 记忆</span>
+        </div>
+      </div>
+
+      <!-- 高精度全脱敏界面视觉示意 -->
+      <div class="stage-mock">
+        <div class="chat-frame-glow">
+          <div class="chat-win">
+            <div class="wx-nav">
+              <div class="wx-avatar"></div>
+              <div class="wx-nav-ico on"></div>
+              <div class="wx-nav-ico"></div>
+              <div class="wx-nav-ico"></div>
+            </div>
+            <div class="wx-list">
+              <div class="wx-search">搜索</div>
+              <div class="wx-item active">
+                <div class="wx-av" style="background:linear-gradient(135deg,#3b82f6,#6366f1);">设</div>
+                <div class="wx-meta">
+                  <div class="wx-name">产品设计协作群</div>
+                  <div class="wx-prev">林知夏: 今天下班前定稿？</div>
+                </div>
+              </div>
+              <div class="wx-item">
+                <div class="wx-av" style="background:#0ea5e9;">林</div>
+                <div class="wx-meta">
+                  <div class="wx-name">林知夏</div>
+                  <div class="wx-prev">视觉稿已经同步了</div>
+                </div>
+              </div>
+              <div class="wx-item">
+                <div class="wx-av" style="background:#8b5cf6;">周</div>
+                <div class="wx-meta">
+                  <div class="wx-name">周明远</div>
+                  <div class="wx-prev">下午三点对齐一下</div>
+                </div>
+              </div>
+              <div class="wx-item">
+                <div class="wx-av" style="background:#10b981;">项</div>
+                <div class="wx-meta">
+                  <div class="wx-name">季度复盘同步群</div>
+                  <div class="wx-prev">[文档] 排期清单.md</div>
+                </div>
+              </div>
+              <div class="wx-item">
+                <div class="wx-av" style="background:#64748b;">传</div>
+                <div class="wx-meta">
+                  <div class="wx-name">文件传输助手</div>
+                  <div class="wx-prev">[图片]</div>
+                </div>
+              </div>
+            </div>
+            <div class="wx-main">
+              <div class="wx-top">
+                <span>产品设计协作群 (18)</span>
+                <span class="wx-winbtns"><span>─</span><span>□</span><span>×</span></span>
+              </div>
+              <div class="wx-msgs">
+                <div class="msg-row">
+                  <div class="msg-av" style="background:#0ea5e9;">林</div>
+                  <div class="msg-col">
+                    <div class="msg-sender">林知夏</div>
+                    <div class="bubble">下周新品页的视觉初稿出来了，大家方便看一眼吗？</div>
+                  </div>
+                </div>
+                <div class="msg-row">
+                  <div class="msg-av" style="background:#8b5cf6;">周</div>
+                  <div class="msg-col">
+                    <div class="msg-sender">周明远</div>
+                    <div class="bubble">刚看了一遍，深浅交替的节奏挺顺眼，留白很舒服</div>
+                  </div>
+                </div>
+                <div class="msg-row me">
+                  <div class="msg-av" style="background:#3b82f6;">我</div>
+                  <div class="msg-col">
+                    <div class="bubble">嗯，重点卖点一眼就能看清，比纯文字版直观多了</div>
+                  </div>
+                </div>
+                <div class="msg-row">
+                  <div class="msg-av" style="background:#0ea5e9;">林</div>
+                  <div class="msg-col">
+                    <div class="msg-sender">林知夏</div>
+                    <div class="bubble">那今天下班前定稿？确认完我把高清切图一并归档</div>
+                  </div>
+                </div>
+              </div>
+              <div class="wx-input">
+                <span class="wx-cursor">输入消息…</span>
+                <span class="wx-send">发送</span>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- 真实比例 44px 纤细流线侧耳（高约窗口 43%、宽 22px，无缝衔接） -->
+        <svg class="ear-attached" viewBox="0 0 44 206" fill="none" xmlns="http://www.w3.org/2000/svg">
+          <defs>
+            <linearGradient id="earGrad1" x1="0" y1="0" x2="44" y2="206" gradientUnits="userSpaceOnUse">
+              <stop offset="0%" stop-color="#3b82f6" />
+              <stop offset="55%" stop-color="#6366f1" />
+              <stop offset="100%" stop-color="#a855f7" />
+            </linearGradient>
+          </defs>
+          <!-- 左缘向左延展盖住外框右竖线，与聊天窗纯白无缝长在一起 -->
+          <path d="M0 1 L3.5 1 C3.5 26 42 15 42 38 L42 168 C42 191 3.5 180 3.5 205 L0 205 Z" fill="#f7f7f8" />
+          <path d="M3.5 1 C3.5 26 42 15 42 38 L42 168 C42 191 3.5 180 3.5 205" stroke="url(#earGrad1)" stroke-width="2.4" stroke-linecap="round" />
+          <!-- 伴聊（高亮激活） -->
+          <rect x="7" y="34" width="30" height="36" rx="8" fill="rgba(59,130,246,0.14)" />
+          <circle cx="33" cy="39.5" r="2.6" fill="#34c759" />
+          <rect x="15.5" y="42" width="13" height="9.4" rx="3" stroke="#2563eb" stroke-width="1.6" />
+          <path d="M19 51.4 L17.3 54 L21 51.4" stroke="#2563eb" stroke-width="1.6" stroke-linejoin="round" />
+          <text x="22" y="65" text-anchor="middle" font-size="8.4" fill="#2563eb" font-weight="500" font-family="PingFang SC, Microsoft YaHei UI, sans-serif">伴聊</text>
+          <!-- 同步（高亮激活） -->
+          <rect x="7" y="75" width="30" height="36" rx="8" fill="rgba(59,130,246,0.10)" />
+          <circle cx="33" cy="80.5" r="2.6" fill="#3b82f6" />
+          <path d="M27.2 87 A6 6 0 0 0 17.2 86.5" stroke="#2563eb" stroke-width="1.6" stroke-linecap="round" />
+          <path d="M16.8 92 A6 6 0 0 0 26.8 92.5" stroke="#2563eb" stroke-width="1.6" stroke-linecap="round" />
+          <text x="22" y="106" text-anchor="middle" font-size="8.4" fill="#2563eb" font-weight="500" font-family="PingFang SC, Microsoft YaHei UI, sans-serif">同步</text>
+          <!-- 分割线 -->
+          <line x1="14" y1="116" x2="30" y2="116" stroke="rgba(15,23,42,0.12)" stroke-width="1.2" />
+          <!-- 设置 -->
+          <line x1="16" y1="127" x2="28" y2="127" stroke="#64748b" stroke-width="1.5" stroke-linecap="round" />
+          <circle cx="19.5" cy="127" r="1.8" fill="#f7f7f8" stroke="#64748b" stroke-width="1.4" />
+          <line x1="16" y1="132" x2="28" y2="132" stroke="#64748b" stroke-width="1.5" stroke-linecap="round" />
+          <circle cx="24.5" cy="132" r="1.8" fill="#f7f7f8" stroke="#64748b" stroke-width="1.4" />
+          <line x1="16" y1="137" x2="28" y2="137" stroke="#64748b" stroke-width="1.5" stroke-linecap="round" />
+          <circle cx="21" cy="137" r="1.8" fill="#f7f7f8" stroke="#64748b" stroke-width="1.4" />
+          <text x="22" y="150" text-anchor="middle" font-size="8.4" fill="#64748b" font-family="PingFang SC, Microsoft YaHei UI, sans-serif">设置</text>
+          <!-- 居中折叠箭头 -->
+          <path d="M24 162 L19.8 166 L24 170" stroke="#94a3b8" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
+        </svg>
+
+        <!-- 底部歌词式建议条 -->
+        <div class="lyrics-float">
+          <span class="lrc-badge">★ 78%</span>
+          <span class="lrc-text">行，我再核一遍细节，五点前给你最终确认</span>
+          <span class="lrc-pill">3条 ▾</span>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ==================== 02 贴边交互三联精析 ==================== -->
+  <section class="poster poster-light" data-slide="p2">
+    <div class="p-head">
+      <div>
+        <span class="eyebrow eyebrow-light"><span class="eyebrow-dot"></span>Crafted Desktop UX</span>
+        <h2 class="p-title">不占屏，不挡字，<span class="grad-text-light">记住每个对话的习惯</span></h2>
+        <p class="p-sub">克制到像素的桌面交互设计：该出现时一眼触达，不需要时彻底隐身。</p>
+      </div>
+      <span class="p-index">02 / 05</span>
+    </div>
+
+    <div class="tri-grid">
+      <!-- 卡 1：44px → 16px 隐形拉耳 -->
+      <div class="ux-card">
+        <div>
+          <div class="ux-kicker">流线贴边 · Z 轴绑定</div>
+          <div class="ux-title">展开纤细，折叠隐形</div>
+        </div>
+        <div class="ear-compare">
+          <div style="display:flex;flex-direction:column;align-items:center;">
+            <svg width="40" height="96" viewBox="0 0 42 104" fill="none">
+              <defs>
+                <linearGradient id="earG2" x1="0" y1="0" x2="42" y2="104" gradientUnits="userSpaceOnUse">
+                  <stop offset="0%" stop-color="#3b82f6"/><stop offset="100%" stop-color="#a855f7"/>
+                </linearGradient>
+              </defs>
+              <line x1="2" y1="0" x2="2" y2="104" stroke="#cbd5e1" stroke-width="1.5"/>
+              <path d="M2 8 C2 24 38 18 38 34 L38 70 C38 86 2 80 2 96 Z" fill="#ffffff" stroke="url(#earG2)" stroke-width="1.4"/>
+              <rect x="8" y="29" width="24" height="16" rx="4.5" fill="rgba(59,130,246,0.12)"/>
+              <rect x="15" y="33.5" width="10" height="6.8" rx="2.2" stroke="#2563eb" stroke-width="1.15"/>
+              <circle cx="28.5" cy="32" r="1.6" fill="#34c759"/>
+              <rect x="8" y="48" width="24" height="16" rx="4.5" fill="rgba(15,23,42,0.04)"/>
+              <path d="M23.5 54 A3.8 3.8 0 0 0 16.8 53.8" stroke="#64748b" stroke-width="1.15" stroke-linecap="round"/>
+              <path d="M16.5 58 A3.8 3.8 0 0 0 23.2 58.2" stroke="#64748b" stroke-width="1.15" stroke-linecap="round"/>
+              <path d="M21.5 72 L18.5 74.5 L21.5 77" stroke="#94a3b8" stroke-width="1.1" stroke-linecap="round"/>
+            </svg>
+            <span class="dim-tag">44 px</span>
+          </div>
+          <span style="color:#94a3b8;font-size:12px;">⇄</span>
+          <div style="display:flex;flex-direction:column;align-items:center;">
+            <svg width="20" height="96" viewBox="0 0 22 104" fill="none">
+              <line x1="2" y1="0" x2="2" y2="104" stroke="#cbd5e1" stroke-width="1.5"/>
+              <path d="M2 24 C2 36 18 32 18 42 L18 62 C18 72 2 68 2 80 Z" fill="#ffffff" stroke="url(#earG2)" stroke-width="1.4"/>
+              <path d="M8.5 48.5 L12 52 L8.5 55.5" stroke="#3b82f6" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+            <span class="dim-tag">16 px</span>
+          </div>
+        </div>
+        <p class="ux-desc">紧贴聊天窗口正上方一层，不霸屏置顶，绝不压住截图与贴图。</p>
+      </div>
+
+      <!-- 卡 2：歌词式建议条悬停展开 3 条 -->
+      <div class="ux-card">
+        <div>
+          <div class="ux-kicker">歌词式建议条 · 自适应避让</div>
+          <div class="ux-title">单行不打扰，悬停看全 3 条</div>
+        </div>
+        <div class="popover-mock">
+          <div class="pop-head">
+            <span>3 条建议 · 点击直接填入输入框</span>
+            <span>收起 ×</span>
+          </div>
+          <div class="cand-row best">
+            <span class="cand-tag">★ 78%</span>
+            <span class="cand-msg">行，我再核一遍细节，五点前给你最终确认</span>
+            <span class="cand-copy">⧉</span>
+          </div>
+          <div class="cand-row">
+            <span class="cand-tag">备选 1</span>
+            <span class="cand-msg">可以，顺便留一份 2x 高清版</span>
+            <span class="cand-copy">⧉</span>
+          </div>
+          <div class="cand-row">
+            <span class="cand-tag">备选 2</span>
+            <span class="cand-msg">没问题，辛苦知夏，定稿同步群里</span>
+            <span class="cand-copy">⧉</span>
+          </div>
+        </div>
+        <p class="ux-desc">窗口贴底或全屏自动换位，展开仅 ~128px，永不遮挡输入框。</p>
+      </div>
+
+      <!-- 卡 3：按对话独立记忆开关 -->
+      <div class="ux-card">
+        <div>
+          <div class="ux-kicker">按会话持久化记忆</div>
+          <div class="ux-title">伴聊与同步彻底解耦</div>
+        </div>
+        <div class="sess-list">
+          <div class="sess-item">
+            <div class="sess-top">
+              <span>产品设计协作群</span>
+              <span style="font-size:8.5px;color:#16a34a;">已记住</span>
+            </div>
+            <div class="sess-pills">
+              <span class="sp sp-on">● 伴聊开启</span>
+              <span class="sp sp-sync">● 同步记忆</span>
+            </div>
+          </div>
+          <div class="sess-item">
+            <div class="sess-top">
+              <span>季度复盘同步群</span>
+              <span style="font-size:8.5px;color:#64748b;">已记住</span>
+            </div>
+            <div class="sess-pills">
+              <span class="sp sp-off">伴聊关闭</span>
+              <span class="sp sp-sync">● 静默仅同步</span>
+            </div>
+          </div>
+        </div>
+        <p class="ux-desc">关掉伴聊立刻隐藏提示条且零 token，下次切回自动沿用。</p>
+      </div>
+    </div>
+  </section>
+
+  <!-- ==================== 03 6 大厂 CLI Agent 免 Key 接入 ==================== -->
+  <section class="poster poster-dark poster-grid" data-slide="p3">
+    <div class="p-head">
+      <div>
+        <span class="eyebrow eyebrow-dark"><span class="eyebrow-dot"></span>Dual Engine · Zero Friction</span>
+        <h2 class="p-title">不折腾 API Key，<span class="grad-text">直接连你本机的 AI Agent</span></h2>
+        <p class="p-sub">CLI Agent 免 Key 与 12 家 API Key 直连清晰二选一，共享深度思考开关，按需叠加 Jev 情感裁判。</p>
+      </div>
+      <span class="p-index">03 / 05</span>
+    </div>
+
+    <div class="cli-layout">
+      <!-- 左侧：清晰二选一引擎架构示意 -->
+      <div class="mode-stack">
+        <div class="acc-box active">
+          <div class="acc-left">
+            <span class="radio-on"></span>
+            <div>
+              <div class="acc-name">CLI Agent（免 API Key）</div>
+              <div class="acc-sub">Codex CLI · 复用本机已登录态</div>
+            </div>
+          </div>
+          <span class="live-chip">● 运行中</span>
+        </div>
+
+        <div class="acc-box idle">
+          <div class="acc-left">
+            <span class="radio-off"></span>
+            <div>
+              <div class="acc-name">API Key 直连</div>
+              <div class="acc-sub">DeepSeek / OpenRouter / 12 家协议</div>
+            </div>
+          </div>
+          <span class="idle-chip">未启用</span>
+        </div>
+
+        <div class="shared-row">
+          <div>
+            <div class="acc-name" style="font-size:10.3px;">深度思考模式（CLI + API 通用）</div>
+            <div class="acc-sub">直连传 thinking，Codex 切换 --effort low/high</div>
+          </div>
+          <span class="mini-switch" style="background:rgba(148,163,184,0.32);"></span>
+        </div>
+
+        <div class="shared-row" style="border-color:rgba(52,199,89,0.28);background:rgba(52,199,89,0.07);">
+          <div>
+            <div class="acc-name" style="font-size:10.3px;">判断 · Jev 情感裁判（可选独立叠加）</div>
+            <div class="acc-sub">为 1 对 1 对话算紧张度与概率排序，关着极速响应</div>
+          </div>
+          <span class="mini-switch"></span>
+        </div>
+      </div>
+
+      <!-- 右侧：6 大厂 Agent 标签矩阵 -->
+      <div class="cli-right">
+        <div class="agent-grid">
+          <div class="agent-card selected">
+            <div class="agent-top"><span class="agent-title">Codex CLI</span><span class="agent-vendor">OpenAI</span></div>
+            <div class="agent-st ok"><span class="d"></span>已登录可用</div>
+          </div>
+          <div class="agent-card">
+            <div class="agent-top"><span class="agent-title">Claude Code</span><span class="agent-vendor">Anthropic</span></div>
+            <div class="agent-st wait"><span class="d"></span>一键安装 / 登录</div>
+          </div>
+          <div class="agent-card">
+            <div class="agent-top"><span class="agent-title">Gemini CLI</span><span class="agent-vendor">Google</span></div>
+            <div class="agent-st wait"><span class="d"></span>已安装 · 终端登录</div>
+          </div>
+          <div class="agent-card">
+            <div class="agent-top"><span class="agent-title">Qwen Code</span><span class="agent-vendor">阿里通义</span></div>
+            <div class="agent-st none"><span class="d"></span>支持一键安装</div>
+          </div>
+          <div class="agent-card">
+            <div class="agent-top"><span class="agent-title">OpenCode</span><span class="agent-vendor">OpenCode</span></div>
+            <div class="agent-st wait"><span class="d"></span>已安装 · 待授权</div>
+          </div>
+          <div class="agent-card">
+            <div class="agent-top"><span class="agent-title">Kimi CLI</span><span class="agent-vendor">月之暗面</span></div>
+            <div class="agent-st none"><span class="d"></span>支持一键安装</div>
+          </div>
+        </div>
+
+        <div class="cli-features">
+          <div class="cf-pill">
+            <div class="cf-t">自动探测直连</div>
+            <div class="cf-s">后台异步扫描已登录 CLI，绝不卡界面</div>
+          </div>
+          <div class="cf-pill">
+            <div class="cf-t">自动注入代理</div>
+            <div class="cf-s">读取 Windows 系统代理，免手动配环境</div>
+          </div>
+          <div class="cf-pill">
+            <div class="cf-t">高可靠守护</div>
+            <div class="cf-s">请求超时自动熔断自恢复，稳定不卡顿</div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ==================== 04 实时口吻学习 × 本地 JSONL 记忆 ==================== -->
+  <section class="poster poster-light" data-slide="p4">
+    <div class="p-head">
+      <div>
+        <span class="eyebrow eyebrow-light"><span class="eyebrow-dot"></span>Persona Learning &amp; Agent Memory</span>
+        <h2 class="p-title">越聊越像你本人，<span class="grad-text-light">也替你的 Agent 记住世界</span></h2>
+        <p class="p-sub">人工改写自动转化为本地口吻画像；开启同步的对话实时追加 UTF-8 JSONL，零服务器直连个人 Agent。</p>
+      </div>
+      <span class="p-index">04 / 05</span>
+    </div>
+
+    <div class="dual-grid">
+      <!-- 左：实时口吻学习 -->
+      <div class="panel-card">
+        <div>
+          <div class="ux-kicker">实时口吻学习 · 零额外 API 费</div>
+          <div class="ux-title">不满意建议？你随手回一句，它立刻学会</div>
+        </div>
+        <div class="diff-pair">
+          <div class="diff-box diff-bad">
+            <span class="diff-tag">✕ 弃用的 AI 建议（偏客套）</span><br />
+            哇塞太厉害了吧！期待您的分享，辛苦您啦！
+          </div>
+          <div class="diff-box diff-good">
+            <span class="diff-tag">✓ 你实际手打发送（吸收为纠偏样本）</span><br />
+            能跑通就很不错了，细节后面慢慢磨
+          </div>
+        </div>
+        <div class="persona-tags">
+          <span class="p-tag">偏短句 · 均长 14 字</span>
+          <span class="p-tag">少感叹号</span>
+          <span class="p-tag">无句尾句号</span>
+        </div>
+      </div>
+
+      <!-- 右：本地 JSONL 记忆之眼 -->
+      <div class="panel-card">
+        <div>
+          <div class="ux-kicker">个人 Agent 之眼 · 自定义目录落盘</div>
+          <div class="ux-title">让聊天记录持续喂给你的个人 Agent</div>
+        </div>
+        <div class="jsonl-box">
+          <div class="jsonl-head">
+            <span>产品设计协作群.jsonl</span>
+            <span>UTF-8 · 实时追加</span>
+          </div>
+          <div>{<span class="jk">"ts"</span>:<span class="jt">"14:05:12"</span>, <span class="jk">"who"</span>:<span class="js">"her"</span>, <span class="jk">"name"</span>:<span class="js">"林知夏"</span>, <span class="jk">"text"</span>:<span class="js">"今天下班前定稿？确认完我把切图归档"</span>}</div>
+          <div>{<span class="jk">"ts"</span>:<span class="jt">"14:05:40"</span>, <span class="jk">"who"</span>:<span class="js">"me"</span>,  <span class="jk">"name"</span>:null, <span class="jk">"text"</span>:<span class="js">"行，我再核一遍细节，五点前给你确认"</span>}</div>
+        </div>
+        <div class="agent-pipe">
+          <span class="pipe-node">离线 OCR</span>
+          <span class="pipe-arrow">→</span>
+          <span class="pipe-node">本地 JSONL</span>
+          <span class="pipe-arrow">→</span>
+          <span class="pipe-node accent">个人 AI Agent / 本地知识库</span>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ==================== 05 隐私宣言与开源名片 ==================== -->
+  <section class="poster poster-dark poster-grid" data-slide="p5">
+    <div class="p-head">
+      <div>
+        <span class="eyebrow eyebrow-dark"><span class="eyebrow-dot"></span>Privacy By Architecture</span>
+        <h2 class="p-title">只看你眼前的画面，<span class="grad-text">从不越界半步</span></h2>
+        <p class="p-sub">不是口头承诺，而是从采集层到发送层写死在代码里的五重硬边界。</p>
+      </div>
+      <span class="p-index">05 / 05</span>
+    </div>
+
+    <div class="shield-grid">
+      <div class="shield-tile">
+        <div class="shield-ico">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+        </div>
+        <div class="shield-t">零 Hook 零注入</div>
+        <div class="shield-s">仅用官方 WGC 截屏与离线 OCR，不碰数据库与内存。</div>
+      </div>
+      <div class="shield-tile">
+        <div class="shield-ico">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="9" cy="9" r="2"/><path d="M21 15l-5-5L5 21"/></svg>
+        </div>
+        <div class="shield-t">截图仅驻内存</div>
+        <div class="shield-s">画面帧不落盘、不进日志、不上传，用完即释放。</div>
+      </div>
+      <div class="shield-tile">
+        <div class="shield-ico">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 2L11 13"/><path d="M22 2l-7 20-4-9-9-4 20-7z"/></svg>
+        </div>
+        <div class="shield-t">永远手动发送</div>
+        <div class="shield-s">点击建议只填入输入框，发不发永远由你确认。</div>
+      </div>
+      <div class="shield-tile">
+        <div class="shield-ico">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+        </div>
+        <div class="shield-t">密钥绝不落盘</div>
+        <div class="shield-s">API Key 只存用户环境变量，绝不写进任何文件。</div>
+      </div>
+      <div class="shield-tile">
+        <div class="shield-ico">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32l1.41 1.41M2 12h2m16 0h2M4.93 19.07l1.41-1.41m11.32-11.32l1.41-1.41"/></svg>
+        </div>
+        <div class="shield-t">主题自动跟随</div>
+        <div class="shield-s">原生 Windows 标题栏与 Apple 设置页，随聊天窗切深浅。</div>
+      </div>
+    </div>
+
+    <div class="oss-footer">
+      <div class="oss-repo">
+        <span style="display:inline-block;width:8px;height:8px;border-radius:50%;background:var(--brand-grad);"></span>
+        <span>github.com/c-mikey/chat-companion-windows</span>
+      </div>
+      <div class="oss-tags">
+        <span class="oss-pill">MIT License</span>
+        <span class="oss-pill">基于 JevChat-Windows 二次开发</span>
+        <span class="oss-pill">单实例托盘后台常驻</span>
+      </div>
+    </div>
+  </section>
+
+</div>
+
+<script>
+  (function () {
+    var tabs = document.querySelectorAll('.deck-tab');
+    var slides = document.querySelectorAll('[data-slide]');
+    function applyFilter(target) {
+      tabs.forEach(function (t) { t.classList.toggle('active', t.getAttribute('data-filter') === target); });
+      slides.forEach(function (s) {
+        var show = target === 'all' || s.getAttribute('data-slide') === target;
+        s.classList.toggle('hidden', !show);
+      });
+    }
+    tabs.forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        applyFilter(btn.getAttribute('data-filter'));
+      });
+    });
+    var params = new URLSearchParams(window.location.search);
+    if (params.get('export') === '1') {
+      document.body.classList.add('export-mode');
+    }
+    if (params.get('slide')) {
+      applyFilter(params.get('slide'));
+    }
+  })();
+</script>
+</body>
+</html>

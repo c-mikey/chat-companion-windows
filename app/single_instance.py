@@ -48,7 +48,10 @@ def _is_jev_process(pid: int) -> bool:
         if not k32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(size)):
             return False
         exe = os.path.basename(buf.value).lower()
-        return exe in ("python.exe", "pythonw.exe", "jevchat.exe", "jev.exe")
+        return exe in (
+            "python.exe", "pythonw.exe",
+            "chat-companion-windows.exe", "jev-chat-windows.exe", "jevchat.exe", "jev.exe",
+        )
     finally:
         k32.CloseHandle(h)
 

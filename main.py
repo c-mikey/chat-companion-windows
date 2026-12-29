@@ -27,6 +27,7 @@ from core.engine import analyze
 
 _GROUP_DEBOUNCE_SEC = 0.55
 _BUSY_WATCHDOG_SEC = 65.0
+_RECONNECT_POLL_SEC = 2.0
 
 # {会话名: {history, result, rev, target, senders}}
 chats = {}
@@ -38,6 +39,8 @@ state = {
     "rerun": None,
     "hwnd": None,
     "chat": "",
+    "user_paused": False,
+    "last_probe": 0.0,
     "debounce": {},  # {title: (due_monotonic, rev)}
 }
 results = queue.Queue()
@@ -108,20 +111,44 @@ def on_language_changed():
 def on_toggle_capture(on):
     global child
     if not on:
+        state["user_paused"] = True
         capture_on.clear()
         state["debounce"].clear()
         state["rerun"] = None
         return
+    state["user_paused"] = False
     if child is None:
         try:
             state["hwnd"], found = find_chat_hwnd()
             state["app"] = found.key
             ov.set_host_hwnd(state["hwnd"])
         except RuntimeError:
-            ov.set_capture(False, "未找到聊天窗口，打开后再开启伴聊")
+            ov.set_capture(False, "未找到聊天窗口，打开聊天软件后将自动吸附")
             return
         child = spawn_worker()
     capture_on.set()
+
+
+def _try_auto_attach():
+    """未挂载聊天窗口且非用户主动全局暂停时，每 2 秒自动探测聊天窗口并重新贴边上线。"""
+    global child
+    if child is not None or state["user_paused"]:
+        return
+    now = time.monotonic()
+    if now - state["last_probe"] < _RECONNECT_POLL_SEC:
+        return
+    state["last_probe"] = now
+    try:
+        hwnd, found = find_chat_hwnd()
+    except RuntimeError:
+        return
+    state["hwnd"] = hwnd
+    state["app"] = found.key
+    ov.set_host_hwnd(hwnd)
+    capture_on.set()
+    ov.set_capture(True)
+    child = spawn_worker()
+    ov.log(f"已自动吸附到聊天窗口（{found.label}）")
 
 
 def on_toggle_reply_mute(title, muted):
@@ -393,6 +420,7 @@ def drain():
 def tick():
     try:
         drain()
+        _try_auto_attach()
         _flush_debounced()
         # 硬看门狗：避免任意极端网络/子进程挂起把 state["busy"] 永久锁死
         if state["busy"] and state["busy_since"] and (time.monotonic() - state["busy_since"]) > _BUSY_WATCHDOG_SEC:
@@ -469,7 +497,7 @@ if __name__ == "__main__":
         state["app"] = found.key
         ov.set_host_hwnd(state["hwnd"])
     except RuntimeError:
-        ov.set_capture(False, "未找到聊天窗口，打开后再开启伴聊")
+        ov.set_capture(False, "未找到聊天窗口，打开聊天软件后将自动吸附")
     else:
         capture_on.set()
         child = spawn_worker()
@@ -478,7 +506,7 @@ if __name__ == "__main__":
     ready_cli = settings.connection_mode() == "cli" and bool(settings.cli_agent() or cli_agents.find_best_ready_agent())
     if not ready_cli and not settings.has_llm_key():
         ov.set_status("请先在设置中配置模型或连接 CLI Agent", "warning")
-        ov.after(0, ov.open_settings)
+        ov.after(0, lambda: ov.open_settings(tab=2))
     if settings.check_update() and update.parse_version(VERSION):
         threading.Thread(target=check_update_bg, daemon=True).start()
     ov.after(50, tick)

@@ -110,7 +110,7 @@ python -m venv .venv
 # 运行全链路自动化测试
 .\.venv\Scripts\python.exe tests\test_jev_redesign.py
 
-# 本地打包为独立可执行目录（dist\jev-chat-windows\）
+# 本地打包为独立可执行目录（dist\chat-companion-windows\）
 .\build.bat
 ```
 

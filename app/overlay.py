@@ -729,7 +729,7 @@ class _DockedRail(QWidget):
             reply_act.triggered.connect(lambda checked: self.owner._set_chat_reply_enabled(chat, checked))
             menu.addAction(reply_act)
 
-            sync_act = QAction("同步此会话给 MIBO", menu)
+            sync_act = QAction("同步此会话记录（JSONL）", menu)
             sync_act.setCheckable(True)
             sync_act.setChecked(settings.is_chat_synced(chat))
             sync_act.triggered.connect(lambda checked: self.owner._set_chat_synced(chat, checked))
@@ -755,7 +755,7 @@ class _DockedRail(QWidget):
             toggle_lrc.triggered.connect(self.owner._toggle_lyrics_visibility)
             menu.addAction(toggle_lrc)
 
-        open_dir = QAction("打开 MIBO 收集目录", menu)
+        open_dir = QAction("打开聊天记录目录", menu)
         open_dir.triggered.connect(self.owner._open_collected_dir)
         menu.addAction(open_dir)
 
@@ -1274,7 +1274,7 @@ class _LyricsBar(QWidget):
             self._pending_refresh = False
             self.refreshBtn.hide()
             self.expRefreshBtn.hide()
-            self.show_toast("已填入微信输入框 · 请确认后手动发送", level="normal", duration_ms=1400, hide_after=True)
+            self.show_toast("已填入聊天输入框 · 请确认后手动发送", level="normal", duration_ms=1400, hide_after=True)
 
     def _dismiss(self):
         self._pinned = False
@@ -1401,7 +1401,7 @@ class Overlay:
         act_cfg.triggered.connect(self.open_settings)
         menu.addAction(act_cfg)
 
-        act_dir = QAction("打开 MIBO 收集目录", menu)
+        act_dir = QAction("打开聊天记录目录", menu)
         act_dir.triggered.connect(self._open_collected_dir)
         menu.addAction(act_dir)
 
@@ -1671,7 +1671,7 @@ class Overlay:
             if not self._capture_on:
                 tip = "全局采集已暂停"
             else:
-                tip = f"点击开启「{chat}」同步给 MIBO" if chat else "打开聊天会话后可在此一键开启同步"
+                tip = f"点击开启「{chat}」聊天记录本地同步" if chat else "打开聊天会话后可在此一键开启同步"
             self.rail.syncBtn.setToolTip(tip)
 
         self.rail.settingsBtn.set_state("设置", dot_color="#f43f5e" if self._has_update else None,
@@ -1736,7 +1736,7 @@ class Overlay:
     def _toggle_sync_from_rail(self):
         chat = self.current_chat()
         if not chat:
-            self.lyrics.show_toast("尚未识别到微信会话，请先点开任意聊天窗口", level="warn", duration_ms=2000)
+            self.lyrics.show_toast("尚未识别到聊天会话，请先点开任意聊天窗口", level="warn", duration_ms=2000)
             self._show_lyrics_bar(force_toast=True)
             return
         self._set_chat_synced(chat, not settings.is_chat_synced(chat))
@@ -1823,8 +1823,10 @@ class Overlay:
     def set_pending_refresh(self, pending: bool):
         self.lyrics.set_pending_refresh(pending)
 
-    def open_settings(self):
+    def open_settings(self, tab: int | None = None):
         self.settings_win.load()
+        if tab is not None:
+            self.settings_win._select_tab(tab)
         self.settings_win.show()
         self.settings_win.raise_()
         self.settings_win.activateWindow()
@@ -1852,7 +1854,7 @@ class Overlay:
             import traceback
             self.log(f"[填入失败] {type(e).__name__}: {e}")
             self.log(f"[填入失败堆栈] {' '.join(traceback.format_exc().split())[:300]}")
-            self.lyrics.show_toast("未能填入，请确认微信窗口可见后重试，或点右侧复制", level="danger",
+            self.lyrics.show_toast("未能填入，请确认聊天窗口可见后重试，或点右侧复制", level="danger",
                                    duration_ms=2600, hide_after=False)
             self._show_lyrics_bar()
             return False

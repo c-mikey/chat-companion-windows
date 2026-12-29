@@ -277,7 +277,7 @@ def test_qt_ui_v2_smoke():
                 assert ov.app.quitOnLastWindowClosed() is False
                 assert not (ov.glow.windowFlags() & ov.rail.windowFlags() & Qt.WindowStaysOnTopHint)
 
-                # 2. 设置页必须使用原生 Windows 标题栏与系统按钮（无红黄绿交通灯、无 FramelessWindowHint）
+                # 2. 设置页必须使用原生 Windows 标题栏与系统按钮（无红黄绿交通灯、无 FramelessWindowHint、已移除半残语言下拉框）
                 sw = ov.settings_win
                 flags = sw.windowFlags()
                 assert not (flags & Qt.FramelessWindowHint)
@@ -286,12 +286,29 @@ def test_qt_ui_v2_smoke():
                 assert bool(flags & Qt.WindowCloseButtonHint)
                 assert not sw.testAttribute(Qt.WA_TranslucentBackground)
                 assert not hasattr(sw, "traffic")
+                assert not hasattr(sw, "languageBox")
 
-                ov.open_settings()
+                # 支持直接定位到指定标签页（首次无配置自动跳 Tab 2「模型与 Agent」）
+                ov.open_settings(tab=2)
                 ov.app.processEvents()
                 assert sw.isVisible()
+                assert sw.stack.currentIndex() == 2
                 assert sw.width() >= 800
                 assert sw.stack.count() == 4
+
+                # 全部拨动开关必须拨完即落盘生效，无需再点保存
+                sw.thinkingSwitch.setChecked(True)
+                ov.app.processEvents()
+                assert settings.thinking() is True
+                sw.thinkingSwitch.setChecked(False)
+                ov.app.processEvents()
+                assert settings.thinking() is False
+                sw.noiseSwitch.setChecked(False)
+                ov.app.processEvents()
+                assert settings.group_noise_filter() is False
+                sw.noiseSwitch.setChecked(True)
+                ov.app.processEvents()
+                assert settings.group_noise_filter() is True
 
                 # 3. 逐一真实点击左侧 4 个导航按钮，验证全部流畅切换
                 expected_titles = ("同步与记录", "回复偏好", "模型与 Agent", "外观与更新")
@@ -448,6 +465,44 @@ def test_single_instance_guard():
     print("[PASS] Windows 单实例互斥锁自测通过")
 
 
+def test_packaging_fill_and_hygiene():
+    """验证打包 spec 无死路径、高分屏填入坐标安全、无私人代号残留。"""
+    from app.fill import _compute_input_click_point
+
+    spec_text = (ROOT / "jev.spec").read_text(encoding="utf-8")
+    assert "wechat-mp.png" not in spec_text
+    assert 'NAME = "chat-companion-windows"' in spec_text
+    assert 'icon="app/jev.ico"' in spec_text
+    for mod in ("app.collector", "app.persona", "app.settings_win",
+                "app.single_instance", "app.window_track", "core.cli_agents"):
+        assert mod in spec_text, f"jev.spec 漏收模块: {mod}"
+
+    # 界面源码中不再向开源用户暴露私人代号 MIBO
+    for rel in ("app/overlay.py", "app/settings_win.py"):
+        src = (ROOT / rel).read_text(encoding="utf-8")
+        assert "MIBO" not in src, f"{rel} 仍残留私人代号 MIBO"
+
+    # 高分屏（200% DPI，窗口 2200x1500，输入区高 320px）点击点应稳落中段，避开顶部工具栏与底边发送键
+    cx, cy = _compute_input_click_point((100, 100, 2300, 1600), (500, 120, 2180, 1180))
+    assert 100 + 500 + 60 <= cx <= 2280
+    assert 100 + 1180 + 80 <= cy <= 1600 - 38
+
+    # 校验 Claude Code 透传 --effort high/low
+    claude_cmds = []
+
+    def fake_run(cmd, **_kw):
+        claude_cmds.append(cmd)
+        return 0, '["好的", "行", "收到"]', ""
+
+    with patch.object(cli_agents, "resolve_executable", return_value="claude"), \
+         patch.object(cli_agents, "_run_cli_process", side_effect=fake_run):
+        cli_agents.chat("claude", "sys", ["hi"], thinking=True)
+        cli_agents.chat("claude", "sys", ["hi"], thinking=False)
+    assert "--effort" in claude_cmds[0] and "high" in claude_cmds[0]
+    assert "--effort" in claude_cmds[1] and "low" in claude_cmds[1]
+    print("[PASS] 打包配置、高分屏填入坐标、开源文案与 Claude 深度思考自测通过")
+
+
 if __name__ == "__main__":
     test_collector_and_custom_dir()
     test_window_no_input_overlap()
@@ -455,5 +510,6 @@ if __name__ == "__main__":
     test_realtime_persona_learning()
     test_cli_agents_and_group_bystander()
     test_single_instance_guard()
+    test_packaging_fill_and_hygiene()
     test_qt_ui_v2_smoke()
     print("=== 全部自测项通过 ===")

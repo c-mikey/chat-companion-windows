@@ -118,10 +118,11 @@ def main() -> int:
                      "draft_provider": "deepseek", "draft_model": "deepseek-flash",
                      "draft_base_url": "", "reply_target": True,
                      "style": "话少，基本不用标点，急了才发感叹号", "thinking": False,
-                     "check_update": True, "update_repo": "jev-chat/jev-chat-windows",
+                     "check_update": True, "update_repo": "c-mikey/chat-companion-windows",
                      "collected_dir": settings.default_collected_dir(),
                      "glow_border": True, "group_noise_filter": True, "protect_pending_reply": True,
-                     "persona_learning": True, "connection_mode": "api", "cli_agent": "codex", "cli_model": "",
+                     "persona_learning": True, "connection_mode": "api", "cli_agent": "codex",
+                     "cli_model": "", "use_jev": True,
                      "debug_view": args.state == "debug", "theme": "light",
                      "sync_chats": [_CHAT], "muted_reply_chats": []}
 
@@ -134,7 +135,7 @@ def main() -> int:
                            update_repo_text=None, collected_dir_text=None, glow_border_on=None,
                            group_noise_filter_on=None, protect_pending_reply_on=None,
                            persona_learning_on=None, connection_mode_text=None,
-                           cli_agent_text=None, cli_model_text=None):
+                           cli_agent_text=None, cli_model_text=None, use_jev_on=None):
         if relationship_text:
             demo_settings["relationship"] = relationship_text
         if context_n is not None:
@@ -155,7 +156,8 @@ def main() -> int:
                             ("check_update", check_update_on), ("debug_view", debug_view_on),
                             ("glow_border", glow_border_on), ("group_noise_filter", group_noise_filter_on),
                             ("protect_pending_reply", protect_pending_reply_on),
-                            ("persona_learning", persona_learning_on)):
+                            ("persona_learning", persona_learning_on),
+                            ("use_jev", use_jev_on)):
             if value is not None:
                 demo_settings[name] = bool(value)
         if sync_chats_list is not None:
@@ -202,6 +204,7 @@ def main() -> int:
         connection_mode=lambda: demo_settings["connection_mode"],
         cli_agent=lambda: demo_settings["cli_agent"],
         cli_model=lambda: demo_settings["cli_model"],
+        use_jev=lambda: demo_settings["use_jev"],
         debug_view=lambda: demo_settings["debug_view"],
         theme=lambda: demo_settings["theme"],
         set_theme=lambda m: demo_settings.__setitem__("theme", m),
@@ -253,7 +256,7 @@ def main() -> int:
             ov.set_chat(_CHAT)
             ov.show(_RESULT)
             ov.set_status("演示模式：已生成 3 条建议，点击填入仅模拟操作。", kind="success")
-            ov.set_update("9.9.9", "https://github.com/jev-chat/jev-chat-windows/releases/latest")
+            ov.set_update("9.9.9", "https://github.com/c-mikey/chat-companion-windows/releases/latest")
             if args.state == "loading":
                 ov.set_busy(True)
                 ov.set_status("演示模式：正在为最新消息生成建议…", kind="busy")
@@ -281,7 +284,7 @@ def main() -> int:
                     print(str(exc))
                     exit_code = 1
                 finally:
-                    ov.app.quit()
+                    ov.quit_app()
 
             QTimer.singleShot(500, save_screenshot)
         ov.run()

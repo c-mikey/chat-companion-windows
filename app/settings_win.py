@@ -24,8 +24,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from app import collector, i18n, persona, settings, window_track
-from app.i18n import LANGUAGES, T
+from app import collector, persona, settings, window_track
+from app.i18n import T
 from app.version import VERSION
 from core import cli_agents, jev_client, llm, providers
 
@@ -733,13 +733,13 @@ class SettingsWindow(QWidget):
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(12)
 
-        # 组 1：MIBO 落盘目录
+        # 组 1：聊天记录落盘目录
         dir_group = _GroupCard(page)
         dir_row = QWidget(dir_group)
         dl = QVBoxLayout(dir_row)
         dl.setContentsMargins(0, 0, 0, 0)
         dl.setSpacing(6)
-        dl.addWidget(self._make_lbl("MIBO 消息落盘目录", "rowTitle"))
+        dl.addWidget(self._make_lbl("聊天记录落盘目录（JSONL）", "rowTitle"))
         ctrl = QHBoxLayout()
         ctrl.setSpacing(6)
         self.dirEdit = QLineEdit(dir_row)
@@ -774,7 +774,7 @@ class SettingsWindow(QWidget):
         sess_group = _GroupCard(page)
         self.curSyncSwitch = self._new_toggle(sess_group)
         self.curSyncSwitch.checkedChanged.connect(self._on_cur_sync_toggled)
-        sess_group.add_kv_row("同步给 MIBO", self.curSyncSwitch, "自动追加写入 JSONL 文件")
+        sess_group.add_kv_row("同步聊天记录", self.curSyncSwitch, "按会话自动追加写入本地 JSONL 文件")
 
         self.curReplySwitch = self._new_toggle(sess_group)
         self.curReplySwitch.checkedChanged.connect(self._on_cur_reply_toggled)
@@ -888,6 +888,7 @@ class SettingsWindow(QWidget):
         clear_btn.setCursor(Qt.PointingHandCursor)
         clear_btn.clicked.connect(self._clear_persona)
         self.personaSwitch = self._new_toggle(p_row)
+        self.personaSwitch.checkedChanged.connect(self._persona_toggled)
         prl.addWidget(clear_btn, 0, Qt.AlignVCenter)
         prl.addWidget(self.personaSwitch, 0, Qt.AlignVCenter)
         g1.add_row(p_row, padding=cp)
@@ -897,9 +898,11 @@ class SettingsWindow(QWidget):
         lay.addWidget(self._make_lbl("群聊策略", "sectionLabel"))
         g2 = _GroupCard(page)
         self.noiseSwitch = self._new_toggle(g2)
-        g2.add_kv_row("群聊噪点过滤", self.noiseSwitch, "纯表情/单字/笑声不冲掉合理建议（仍同步给 MIBO）", padding=cp)
+        self.noiseSwitch.checkedChanged.connect(self._noise_toggled)
+        g2.add_kv_row("群聊噪点过滤", self.noiseSwitch, "纯表情/单字/笑声不冲掉合理建议（仍照常落盘同步）", padding=cp)
 
         self.protectSwitch = self._new_toggle(g2)
+        self.protectSwitch.checkedChanged.connect(self._protect_toggled)
         g2.add_kv_row("待发建议保护", self.protectSwitch, "已有建议展示时，新消息仅显示刷新按钮不强行覆盖", padding=cp)
 
         t_wrap = QWidget(g2)
@@ -910,6 +913,7 @@ class SettingsWindow(QWidget):
         self.atCheck.setObjectName("appleCheck")
         self.atCheck.setChecked(True)
         self.targetSwitch = self._new_toggle(t_wrap)
+        self.targetSwitch.checkedChanged.connect(self._target_toggled)
         tl.addWidget(self.atCheck)
         tl.addWidget(self.targetSwitch)
         g2.add_kv_row("群聊指定回复对象", t_wrap, "右键侧耳可切换针对特定群友回复", padding=cp)
@@ -1084,9 +1088,10 @@ class SettingsWindow(QWidget):
         st_hdr.addWidget(self._make_lbl("CLI + API 通用", "accentChip"))
         st_hdr.addStretch(1)
         stl.addLayout(st_hdr)
-        stl.addWidget(self._make_lbl("关闭 = 快速模式（Codex 低推理 / API 关思考，秒回）；开启 = 深度推敲（慢但更细）", "rowSub"))
+        stl.addWidget(self._make_lbl("关闭 = 快速模式（Codex / Claude 低推理、API 关思考，秒回）；开启 = 深度推敲（慢但更细）", "rowSub"))
         st_row.addLayout(stl, 1)
         self.thinkingSwitch = self._new_toggle(self.sharedThinkCard)
+        self.thinkingSwitch.checkedChanged.connect(self._thinking_toggled)
         st_row.addWidget(self.thinkingSwitch, 0, Qt.AlignVCenter)
         eg.addWidget(self.sharedThinkCard)
 
@@ -1193,23 +1198,17 @@ class SettingsWindow(QWidget):
         g_app.add_kv_row("窗口蓝紫微光细框", self.glowSwitch, "Win11 隐藏系统粗黄框，贴合聊天窗口绘制 1.5px 无缝渐变外框")
         lay.addWidget(g_app)
 
-        # 语言与更新源
+        # 更新源
         g_sys = _GroupCard(page)
-        self.languageBox = QComboBox(g_sys)
-        self.languageBox.setObjectName("appleCombo")
-        self.languageBox.setFixedSize(160, 26)
-        self.languageBox.addItems([name for name, _ in LANGUAGES])
-        self.languageBox.currentIndexChanged.connect(self._language_changed)
-        g_sys.add_kv_row("界面语言 / Language", self.languageBox)
-
         self.updateSwitch = self._new_toggle(g_sys)
+        self.updateSwitch.checkedChanged.connect(self._update_toggled)
         g_sys.add_kv_row("启动时检查更新", self.updateSwitch, "有新版仅在设置图标右上角亮小红点")
 
         self.repoEdit = QLineEdit(g_sys)
         self.repoEdit.setObjectName("appleInput")
         self.repoEdit.setFixedSize(250, 26)
         self.repoEdit.setPlaceholderText("owner/repo（留空不检查）")
-        g_sys.add_kv_row("更新仓库（GitHub）", self.repoEdit, "二开/开源可改为你自己的仓库地址")
+        g_sys.add_kv_row("更新仓库（GitHub）", self.repoEdit, "开源可改为你自己的仓库地址")
         lay.addWidget(g_sys)
         lay.addStretch(1)
         self.stack.addWidget(page)
@@ -1708,7 +1707,7 @@ class SettingsWindow(QWidget):
     # ---------- 数据加载与保存 ----------
     def _pick_collected_dir(self):
         cur = self.dirEdit.text().strip() or settings.collected_dir()
-        chosen = QFileDialog.getExistingDirectory(self, "选择 MIBO 消息落盘文件夹", cur)
+        chosen = QFileDialog.getExistingDirectory(self, "选择聊天记录落盘文件夹", cur)
         if chosen:
             norm = os.path.normpath(chosen)
             self.dirEdit.setText(norm)
@@ -1767,13 +1766,12 @@ class SettingsWindow(QWidget):
         self.updateCard.show()
         self._nav_items[3].set_dot(True)
 
-    def load(self):
-        lang = i18n.language()
-        idx = next((i for i, (_, code) in enumerate(LANGUAGES) if code == lang), 0)
-        self.languageBox.blockSignals(True)
-        self.languageBox.setCurrentIndex(idx)
-        self.languageBox.blockSignals(False)
+    def _set_toggle_quiet(self, toggle: _AppleToggle, checked: bool):
+        toggle.blockSignals(True)
+        toggle.setChecked(bool(checked))
+        toggle.blockSignals(False)
 
+    def load(self):
         rel = settings.relationship()
         r_idx = next((i for i, (_, val) in enumerate(_RELATIONSHIPS) if val == rel), len(_RELATIONSHIPS) - 1)
         self.relationshipBox.setCurrentIndex(r_idx)
@@ -1781,35 +1779,55 @@ class SettingsWindow(QWidget):
         self.relEdit.setVisible(_RELATIONSHIPS[r_idx][1] is None)
         self.styleEdit.setText(settings.style())
         self.contextBox.setValue(settings.context())
-        self.targetSwitch.setChecked(settings.reply_target())
-        self.noiseSwitch.setChecked(settings.group_noise_filter())
-        self.protectSwitch.setChecked(settings.protect_pending_reply())
-        self.personaSwitch.setChecked(settings.persona_learning())
+        self._set_toggle_quiet(self.targetSwitch, settings.reply_target())
+        self._set_toggle_quiet(self.noiseSwitch, settings.group_noise_filter())
+        self._set_toggle_quiet(self.protectSwitch, settings.protect_pending_reply())
+        self._set_toggle_quiet(self.personaSwitch, settings.persona_learning())
         self._set_group(self.jev, settings.jev_provider(), settings.jev_model())
         self._set_group(self.draft, settings.draft_provider(), settings.draft_model())
         self.baseEdit.setText(settings.draft_base_url())
-        self.thinkingSwitch.setChecked(settings.thinking())
+        self._set_toggle_quiet(self.thinkingSwitch, settings.thinking())
         self._cli_selected = settings.cli_agent() or self._cli_selected or "codex"
         self.cliModelEdit.setText(settings.cli_model())
         self._switch_conn_mode(settings.connection_mode(), user_action=False)
         jev_on = settings.use_jev()
-        self.jevEnableSwitch.blockSignals(True)
-        self.jevEnableSwitch.setChecked(jev_on)
-        self.jevEnableSwitch.blockSignals(False)
+        self._set_toggle_quiet(self.jevEnableSwitch, jev_on)
         self._apply_jev_toggle_ui(jev_on)
         self._refresh_cli_cards_async(auto_link=False)
-        self.updateSwitch.setChecked(settings.check_update())
+        self._set_toggle_quiet(self.updateSwitch, settings.check_update())
         self.repoEdit.setText(settings.update_repo())
         self.dirEdit.setText(settings.collected_dir())
-        self.glowSwitch.blockSignals(True)
-        self.glowSwitch.setChecked(settings.glow_border())
-        self.glowSwitch.blockSignals(False)
+        self._set_toggle_quiet(self.glowSwitch, settings.glow_border())
         self.set_debug_switch(settings.debug_view())
         self._sync_model_fields()
         self.refresh_sync_summary()
         self.refresh_persona_summary()
         self.refresh_sample_nudge(self.owner._sample_count)
         self.feedback.setText("")
+
+    def _thinking_toggled(self, on: bool):
+        settings.save(thinking_on=on)
+        self._show_feedback("深度思考模式已开启（慢但更细）。" if on else "已切回快速模式（响应更快）。")
+
+    def _persona_toggled(self, on: bool):
+        settings.save(persona_learning_on=on)
+        self._show_feedback("已开启实时口吻学习。" if on else "已暂停实时口吻学习。")
+
+    def _noise_toggled(self, on: bool):
+        settings.save(group_noise_filter_on=on)
+        self._show_feedback("已开启群聊噪点过滤。" if on else "已关闭群聊噪点过滤。")
+
+    def _protect_toggled(self, on: bool):
+        settings.save(protect_pending_reply_on=on)
+        self._show_feedback("已开启待发建议保护。" if on else "已关闭待发建议保护。")
+
+    def _target_toggled(self, on: bool):
+        settings.save(reply_target_on=on)
+        self._show_feedback("已开启群聊指定回复对象。" if on else "已关闭群聊指定回复对象。")
+
+    def _update_toggled(self, on: bool):
+        settings.save(check_update_on=on)
+        self._show_feedback("已开启启动检查更新。" if on else "已关闭启动检查更新。")
 
     def _on_cur_sync_toggled(self, on: bool):
         chat = self.owner.current_chat()
@@ -1831,20 +1849,7 @@ class SettingsWindow(QWidget):
         self.owner._refresh_glow_visibility()
 
     def set_debug_switch(self, on: bool):
-        self.debugSwitch.blockSignals(True)
-        self.debugSwitch.setChecked(on)
-        self.debugSwitch.blockSignals(False)
-
-    def _language_changed(self, index: int):
-        if not 0 <= index < len(LANGUAGES):
-            return
-        try:
-            settings.save(lang_text=LANGUAGES[index][1])
-        except Exception:
-            return
-        i18n.reload(LANGUAGES[index][1])
-        if self.owner.on_language_changed:
-            self.owner.on_language_changed()
+        self._set_toggle_quiet(self.debugSwitch, on)
 
     def _show_feedback(self, text: str, error: bool = False):
         pal = _APPLE[self._theme]

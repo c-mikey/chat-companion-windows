@@ -46,6 +46,26 @@ def set_clipboard(text):
     raise RuntimeError("OpenClipboard 连续失败，剪贴板被其他程序占用")
 
 
+def _compute_input_click_point(win_rect: tuple[int, int, int, int], area: tuple[int, int, int, int]) -> tuple[int, int]:
+    """按聊天窗口物理矩形与消息区底线计算输入框安全点击坐标（自适应高分屏 DPI 缩放，避开工具栏与发送键）。"""
+    left, top, right, bottom = win_rect
+    x0, _y0, x1, y1 = area
+    win_h = max(0, bottom - top)
+    pane_w = max(0, x1 - x0)
+    input_h = max(0, win_h - y1)
+    dx = max(60, min(120, int(pane_w * 0.16))) if pane_w else 60
+    if input_h >= 96:
+        # 落在输入区垂直正中偏上，既跨过 150%/200% DPI 下的顶部工具栏，又远离底部发送按钮
+        dy = max(48, min(int(input_h * 0.50), input_h - 38))
+    elif input_h > 20:
+        dy = max(16, int(input_h * 0.55))
+    else:
+        dy = 40
+    cx = min(right - 20, left + x0 + dx)
+    cy = min(bottom - 18, top + y1 + dy)
+    return int(cx), int(cy)
+
+
 def fill(hwnd, area, text):
     """area = 消息区 (x0, y0, x1, y1)；输入框就在底线 y1 下面。"""
     from app.capture import unminimize
@@ -54,8 +74,7 @@ def fill(hwnd, area, text):
     r = w.RECT()
     if ctypes.windll.dwmapi.DwmGetWindowAttribute(hwnd, 9, ctypes.byref(r), ctypes.sizeof(r)) != 0:  # 扩展边界，跟 WGC 帧对齐
         u32.GetWindowRect(hwnd, ctypes.byref(r))
-    x0, _, _, y1 = area
-    cx, cy = r.left + x0 + 60, r.top + y1 + 40  # 分隔线下 40px = 输入框文字区；工具栏和「发送」在输入区最底下，碰不到
+    cx, cy = _compute_input_click_point((r.left, r.top, r.right, r.bottom), area)
     unminimize(hwnd)
 
     # SetForegroundWindow 有前台窗口保护，普通后台进程会被拒；AttachThreadInput 绕过

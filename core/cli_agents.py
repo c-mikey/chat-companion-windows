@@ -597,11 +597,16 @@ def chat(agent_id: str, system: str, turns: list[str], model: str | None = None,
 
         cli_env = _env_with_system_proxy()
         if agent_id == "claude":
-            cmd = [exe, "-p", "--output-format", "text", "--no-session-persistence"]
+            cmd = [
+                exe, "-p", "--output-format", "text",
+                "--no-session-persistence",
+                "--effort", "high" if thinking else "low",
+            ]
             if model_str:
                 cmd += ["--model", model_str]
             rc, stdout, stderr = _run_cli_process(
-                cmd, stdin_text=prompt, timeout=timeout, env=cli_env, cwd=tempfile.gettempdir(),
+                cmd, stdin_text=prompt, timeout=max(timeout, 40.0 if thinking else 25.0),
+                env=cli_env, cwd=tempfile.gettempdir(),
             )
         elif agent_id == "gemini":
             # Windows 下 gemini.cmd 批处理参数遇换行会截断，改为 stdin 喂完整上下文 + 单行短 -p + --skip-trust

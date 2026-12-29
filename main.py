@@ -193,6 +193,34 @@ def on_toggle_reply_mute(title, muted):
             start_analyze(title, msgs)
 
 
+# 切换关系时按当前会话最新语境即时重算（仅当伴聊开启且有可回复内容）
+def on_relationship_change(title, _rel):
+    if not title or not capture_on.is_set() or settings.is_chat_reply_muted(title):
+        return
+    if title == "朋友圈":
+        if state.get("moment"):
+            chat_of("朋友圈")["rev"] += 1
+            if state["busy"]:
+                state["rerun"] = ("朋友圈", dict(state["moment"]))
+                ov.set_busy(True)
+            else:
+                start_moment_analyze(state["moment"])
+        return
+    chat = chat_of(title)
+    msgs = list(chat["history"])
+    if not msgs or not any(m[0] == "her" for m in msgs):
+        return
+    # 仅在最后一条是对方消息，或界面正展示着旧建议时立刻按新关系刷新
+    if msgs[-1][0] == "her" or ov.has_active_suggestions():
+        chat["rev"] += 1
+        if state["busy"]:
+            state["rerun"] = (title, msgs)
+            if title == ov.current_chat():
+                ov.set_busy(True)
+        else:
+            start_analyze(title, msgs)
+
+
 def analyze_bg(msgs, title, revision, job_id, reply_to=None):
     def _on_partial(partial_r):
         results.put(("partial", partial_r, title, revision, job_id))
@@ -200,7 +228,7 @@ def analyze_bg(msgs, title, revision, job_id, reply_to=None):
     use_cli = settings.connection_mode() == "cli"
     cli_id = settings.cli_agent() if use_cli else None
     try:
-        results.put(("ok", analyze(msgs, settings.relationship(), context=settings.context(),
+        results.put(("ok", analyze(msgs, settings.relationship_for(title), context=settings.context(),
                                    model=(settings.cli_model() if use_cli else settings.draft_model()) or None,
                                    provider=settings.draft_provider(),
                                    base_url=settings.draft_base_url() or None,
@@ -227,6 +255,7 @@ def analyze_moment_bg(moment_info, revision, job_id):
             moment_info.get("ocr_lines") or [],
             image_bytes=img,
             reply_to=moment_info.get("reply_to"),
+            relationship=settings.relationship_for("朋友圈"),
             model=(settings.cli_model() if use_cli else settings.draft_model()) or None,
             provider=settings.draft_provider(),
             base_url=settings.draft_base_url() or None,
@@ -598,6 +627,7 @@ if __name__ == "__main__":
                  on_language_changed=on_language_changed,
                  on_toggle_reply_mute=on_toggle_reply_mute,
                  on_manual_refresh=on_manual_refresh,
+                 on_relationship_change=on_relationship_change,
                  result_of=lambda t: chats.get(t, {}).get("result"))
     try:
         state["hwnd"], found = find_chat_hwnd()

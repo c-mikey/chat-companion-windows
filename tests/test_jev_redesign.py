@@ -455,6 +455,30 @@ def test_qt_ui_v2_smoke():
                 assert ov.lyrics.isVisible()
                 ov.set_capture(False)
                 assert not ov.lyrics.isVisible()
+                # 5. 挂耳快捷选关系 + 按会话自动记住 + 切换回调触发
+                rel_events = []
+                ov.on_relationship_change = lambda c, r: rel_events.append((c, r))
+                ov.set_chat("甲方张总")
+                ov._apply_chat_relationship("甲方张总", "客户")
+                assert settings.relationship_for("甲方张总") == "客户"
+                assert settings.has_chat_relationship("甲方张总") is True
+                assert ov.rail.relBtn._text == "客户"
+                assert rel_events[-1] == ("甲方张总", "客户")
+
+                ov.set_chat("家人群")
+                ov._apply_chat_relationship("家人群", "family")
+                assert settings.relationship_for("家人群") == "family"
+                assert ov.rail.relBtn._text == "家人"
+
+                # 切回「甲方张总」，挂耳文字自动还原为「客户」；切到未设定的会话还原默认
+                ov.set_chat("甲方张总")
+                assert ov.rail.relBtn._text == "客户" and ov.rail.width() == 44
+                ov.set_chat("陌生新会话")
+                assert settings.has_chat_relationship("陌生新会话") is False
+                assert ov.rail.relBtn._text == settings.relationship_label(settings.relationship())[:2]
+                # 恢复默认关系后清除会话覆盖
+                ov._apply_chat_relationship("甲方张总", None)
+                assert settings.has_chat_relationship("甲方张总") is False
             finally:
                 if ov.tray is not None:
                     ov.tray.hide()

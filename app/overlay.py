@@ -17,8 +17,8 @@ from PySide6.QtGui import (
     QAction, QBrush, QColor, QFont, QIcon, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap,
 )
 from PySide6.QtWidgets import (
-    QApplication, QFileDialog, QFrame, QGridLayout, QHBoxLayout, QLabel, QMenu, QPushButton,
-    QSizePolicy, QStackedWidget, QSystemTrayIcon, QVBoxLayout, QWidget,
+    QApplication, QFileDialog, QFrame, QGridLayout, QHBoxLayout, QInputDialog, QLabel, QMenu,
+    QPushButton, QSizePolicy, QStackedWidget, QSystemTrayIcon, QVBoxLayout, QWidget,
 )
 from qfluentwidgets import (
     BodyLabel, CardWidget, CheckBox, ComboBox, EditableComboBox, HyperlinkButton, LineEdit,
@@ -349,6 +349,12 @@ class _AppleIconBtn(QPushButton):
             p.drawLine(QPointF(cx - 5.0, cy + 4.7), QPointF(cx - 2.4, cy + 3.9))
             if self._muted:
                 p.drawLine(QPointF(cx - 6.4, cy - 5.6), QPointF(cx + 6.4, cy + 5.6))
+        elif self._kind == "relation":
+            # 极简苹果风双人关系细线条图标（主人物 + 侧后方微轮廓）
+            p.drawEllipse(QPointF(cx - 1.6, cy - 2.6), 2.5, 2.5)
+            p.drawArc(QRectF(cx - 6.2, cy + 0.8, 9.2, 7.6), 20 * 16, 140 * 16)
+            p.drawEllipse(QPointF(cx + 3.6, cy - 1.9), 1.8, 1.8)
+            p.drawArc(QRectF(cx + 0.6, cy + 1.4, 6.2, 5.8), 15 * 16, 105 * 16)
         elif self._kind == "settings":
             # 极简三条苹果风滑块线
             for dy, kx in ((-3.9, -1.9), (0.0, 2.4), (3.9, -0.7)):
@@ -478,6 +484,10 @@ class _DockedRail(QWidget):
         self.chatBtn = _AppleIconBtn("chat", "伴聊", self)
         self.chatBtn.clicked.connect(owner._toggle_chat_companion_from_rail)
         self.vbox.addWidget(self.chatBtn, 0, Qt.AlignHCenter)
+
+        self.relBtn = _AppleIconBtn("relation", "朋友", self)
+        self.relBtn.clicked.connect(owner._open_relation_picker)
+        self.vbox.addWidget(self.relBtn, 0, Qt.AlignHCenter)
 
         self.syncBtn = _AppleIconBtn("sync", "同步", self)
         self.syncBtn.clicked.connect(owner._toggle_sync_from_rail)
@@ -625,7 +635,7 @@ class _DockedRail(QWidget):
                 self.vbox.setContentsMargins(5, 10, 5, 10)
             else:
                 self.vbox.setContentsMargins(6, 30, 4, 30)
-            base_h = 166 if self._side == "inner_right" else 206
+            base_h = 204 if self._side == "inner_right" else 246
             h = base_h + (20 if self.recallBtn.isVisible() else 0)
             self.setFixedSize(44, h)
         self.update()
@@ -634,7 +644,7 @@ class _DockedRail(QWidget):
         if self._collapsed == collapsed:
             return
         self._collapsed = collapsed
-        for w in (self.chatBtn, self.syncBtn, self.sep, self.settingsBtn, self.foldMini):
+        for w in (self.chatBtn, self.relBtn, self.syncBtn, self.sep, self.settingsBtn, self.foldMini):
             w.setVisible(not collapsed)
         if collapsed:
             self.recallBtn.hide()
@@ -654,7 +664,7 @@ class _DockedRail(QWidget):
     def set_theme(self, mode: str):
         self._theme = mode
         self.foldMini.set_theme(mode)
-        for b in (self.chatBtn, self.syncBtn, self.settingsBtn):
+        for b in (self.chatBtn, self.relBtn, self.syncBtn, self.settingsBtn):
             b.set_theme(mode)
         self._apply_style()
         self.update()
@@ -1321,7 +1331,8 @@ class Overlay:
 
     def __init__(self, on_fill, on_toggle_capture=None, on_target_change=None, result_of=None,
                  on_toggle_debug=None, on_language_changed=None, on_toggle_sync=None,
-                 on_toggle_reply_mute=None, on_manual_refresh=None):
+                 on_toggle_reply_mute=None, on_manual_refresh=None,
+                 on_relationship_change=None):
         self.app = QApplication.instance() or QApplication([])
         # 后台静默运行核心：关闭设置页或隐藏挂件绝不退出进程！
         self.app.setQuitOnLastWindowClosed(False)
@@ -1339,6 +1350,7 @@ class Overlay:
         self.on_toggle_sync = on_toggle_sync
         self.on_toggle_reply_mute = on_toggle_reply_mute
         self.on_manual_refresh = on_manual_refresh
+        self.on_relationship_change = on_relationship_change
         self.result_of = result_of
 
         self.cands: list[str] = []
@@ -1666,6 +1678,23 @@ class Overlay:
         # 外缘边框仅在全局暂停时切换灰框，保证微光细框与挂耳无缝连贯
         self.rail.set_paused(not self._capture_on)
 
+        # 挂耳「关系」快捷按钮：动态显示当前会话关系（最多 2 字保持纤细对齐）
+        eff_rel = settings.relationship_for(chat)
+        full_rel_lbl = settings.relationship_label(eff_rel)
+        short_rel_lbl = full_rel_lbl[:2] if len(full_rel_lbl) > 2 else full_rel_lbl
+        has_custom_rel = settings.has_chat_relationship(chat)
+        self.rail.relBtn.set_state(
+            short_rel_lbl,
+            dot_color=None,
+            active=has_custom_rel and self._capture_on,
+            muted=not self._capture_on,
+        )
+        if chat:
+            src_note = "已为本会话单独记住" if has_custom_rel else "沿用全局默认"
+            self.rail.relBtn.setToolTip(f"「{chat}」关系：{full_rel_lbl}（{src_note}）\n点击 1 秒切换关系并自动记住")
+        else:
+            self.rail.relBtn.setToolTip(f"默认关系：{full_rel_lbl}\n点开对话后可按会话单独切换并记住")
+
         if synced and self._capture_on:
             self.rail.syncBtn.set_state("同步", dot_color=pal["mibo"], active=True, muted=False)
             extra = "（本会话已关伴聊，静默仅同步）" if muted_reply else ""
@@ -1729,6 +1758,95 @@ class Overlay:
             return
         currently_enabled = not settings.is_chat_reply_muted(chat)
         self._set_chat_reply_enabled(chat, not currently_enabled)
+
+    def _apply_chat_relationship(self, chat: str, rel_value: str | None):
+        """保存当前会话（或全局）关系，刷新挂耳与设置页，并通知主流程立即重算建议。"""
+        if chat:
+            settings.set_chat_relationship(chat, rel_value)
+            eff = settings.relationship_for(chat)
+        else:
+            if rel_value:
+                settings.save(relationship_text=rel_value)
+            eff = settings.relationship()
+        self._refresh_rail_buttons()
+        if self.settings_win.isVisible():
+            self.settings_win.load()
+        if self.on_relationship_change:
+            self.on_relationship_change(chat, eff)
+
+    def _prompt_custom_relationship(self, chat: str):
+        cur_lbl = settings.relationship_label(settings.relationship_for(chat))
+        title = f"为「{chat}」设置自定义关系" if chat else "设置默认自定义关系"
+        text, ok = QInputDialog.getText(
+            self.rail, title, "输入关系名称（如：甲方 / 导师 / 领导 / 长辈）：", text=cur_lbl
+        )
+        if ok and text.strip():
+            self._apply_chat_relationship(chat, text.strip())
+
+    def _open_relation_picker(self):
+        """点击挂耳关系按钮弹出苹果风轻量快捷选单，1 秒按对话切换并记住关系。"""
+        chat = self.current_chat()
+        eff = settings.relationship_for(chat)
+        has_custom = settings.has_chat_relationship(chat)
+        pal = _THEMES[self._theme]
+
+        menu = QMenu(self.rail)
+        menu.setStyleSheet(
+            f"QMenu {{ background: {pal['card']}; color: {pal['text_strong']}; "
+            f"border: 1px solid {pal['border_subtle']}; border-radius: 10px; padding: 5px; "
+            f"font-size: 12px; }}"
+            f"QMenu::item {{ padding: 6px 20px 6px 12px; border-radius: 6px; }}"
+            f"QMenu::item:selected {{ background: {_BLUE}; color: #ffffff; }}"
+            f"QMenu::item:disabled {{ color: {pal['muted']}; font-size: 11px; padding: 4px 10px; }}"
+            f"QMenu::separator {{ height: 1px; background: {pal['border_subtle']}; margin: 4px 8px; }}"
+        )
+
+        hdr_txt = f"「{chat}」关系（自动记住）" if chat else "默认对话关系（全局）"
+        hdr = QAction(hdr_txt, menu)
+        hdr.setEnabled(False)
+        menu.addAction(hdr)
+        menu.addSeparator()
+
+        preset_vals = {val for _, val in settings.RELATIONSHIP_PRESETS}
+        for label, val in settings.RELATIONSHIP_PRESETS:
+            act = QAction(label, menu)
+            act.setCheckable(True)
+            act.setChecked(eff == val)
+            act.triggered.connect(lambda _=False, v=val, c=chat: self._apply_chat_relationship(c, v))
+            menu.addAction(act)
+
+        if eff not in preset_vals:
+            cur_custom = QAction(f"自定义：{settings.relationship_label(eff)}", menu)
+            cur_custom.setCheckable(True)
+            cur_custom.setChecked(True)
+            cur_custom.triggered.connect(lambda _=False, c=chat: self._prompt_custom_relationship(c))
+            menu.addAction(cur_custom)
+
+        menu.addSeparator()
+        custom_act = QAction("自定义关系…", menu)
+        custom_act.triggered.connect(lambda _=False, c=chat: self._prompt_custom_relationship(c))
+        menu.addAction(custom_act)
+
+        if chat and has_custom:
+            def_lbl = settings.relationship_label(settings.relationship())
+            reset_act = QAction(f"恢复默认（{def_lbl}）", menu)
+            reset_act.triggered.connect(lambda _=False, c=chat: self._apply_chat_relationship(c, None))
+            menu.addAction(reset_act)
+
+        # 优雅贴在挂耳按钮旁弹出
+        btn = self.rail.relBtn
+        if self.rail._side == "left":
+            pt = btn.mapToGlobal(QPoint(btn.width() + 6, 0))
+        else:
+            mh = menu.sizeHint()
+            scr = self.app.screenAt(btn.mapToGlobal(QPoint(0, 0))) or self.app.primaryScreen()
+            ag = scr.availableGeometry()
+            right_pt = btn.mapToGlobal(QPoint(btn.width() + 6, 0))
+            if right_pt.x() + mh.width() <= ag.right() - 6:
+                pt = right_pt
+            else:
+                pt = btn.mapToGlobal(QPoint(-mh.width() - 6, 0))
+        menu.exec(pt)
 
     def _toggle_capture_from_rail(self):
         """全局暂停 / 恢复读屏采集（系统托盘 & 挂耳右键入口）。"""

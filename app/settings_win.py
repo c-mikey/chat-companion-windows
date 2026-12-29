@@ -30,10 +30,7 @@ from app.version import VERSION
 from core import cli_agents, jev_client, llm, providers
 
 _LOG_LINES = 300
-_RELATIONSHIPS = [
-    ("恋人", "romantic partners"), ("朋友", "friends"), ("同事", "colleagues"),
-    ("家人", "family"), ("自定义", None),
-]
+_RELATIONSHIPS = list(settings.RELATIONSHIP_PRESETS) + [("自定义", None)]
 
 _APPLE = {
     "light": {
@@ -852,7 +849,7 @@ class SettingsWindow(QWidget):
         )
         rl.addWidget(self.relationshipBox)
         rl.addWidget(self.relEdit)
-        g1.add_kv_row("对话关系", rel_wrap, "帮助模型把握称呼与分寸", padding=cp)
+        g1.add_kv_row("默认对话关系", rel_wrap, "未单独设定时的默认关系；可在挂耳按对话 1 秒切换并记住", padding=cp)
 
         # 说话风格（样本不足提示直接显示为副标题，不额外占用一行高度）
         style_row = QWidget(g1)
@@ -1976,5 +1973,6 @@ class SettingsWindow(QWidget):
             self._show_feedback("保存失败，请检查配置文件是否可写。", error=True)
             return
         self.load()
+        self.owner._refresh_rail_buttons()
         self.owner._refresh_glow_visibility()
         self._show_feedback("设置已保存，立即生效。")

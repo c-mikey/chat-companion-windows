@@ -127,7 +127,8 @@ def main() -> int:
                      "debug_view": args.state == "debug", "theme": "light",
                      "default_companion_on": False, "default_sync_on": False,
                      "sync_chats": [_CHAT], "muted_sync_chats": [],
-                     "enabled_reply_chats": [_CHAT], "muted_reply_chats": []}
+                     "enabled_reply_chats": [_CHAT], "muted_reply_chats": [],
+                     "chat_relationships": {_CHAT: "群友"}}
 
     def save_demo_settings(relationship_text=None, context_n=None, *, jev_provider_text=None,
                            jev_key_text=None, jev_model_text=None, draft_provider_text=None,
@@ -136,6 +137,7 @@ def main() -> int:
                            check_update_on=None, debug_view_on=None, lang_text=None,
                            theme_text=None, sync_chats_list=None, muted_sync_chats_list=None,
                            enabled_reply_chats_list=None, muted_reply_chats_list=None,
+                           chat_relationships_map=None,
                            default_companion_on_val=None, default_sync_on_val=None,
                            update_repo_text=None, collected_dir_text=None, glow_border_on=None,
                            group_noise_filter_on=None, protect_pending_reply_on=None,
@@ -177,6 +179,8 @@ def main() -> int:
             demo_settings["enabled_reply_chats"] = list(enabled_reply_chats_list)
         if muted_reply_chats_list is not None:
             demo_settings["muted_reply_chats"] = list(muted_reply_chats_list)
+        if chat_relationships_map is not None:
+            demo_settings["chat_relationships"] = dict(chat_relationships_map)
 
     def fake_jev_models(provider, key, timeout=10):
         """演示不联网：给一小撮假模型，让「获取模型」按钮在本地也走得通。"""
@@ -198,6 +202,13 @@ def main() -> int:
         jev_key=lambda: demo_settings["jev_key"],
         llm_key=lambda: demo_settings["llm_key"],
         relationship=lambda: demo_settings["relationship"],
+        chat_relationships=lambda: dict(demo_settings["chat_relationships"]),
+        has_chat_relationship=lambda c: bool(c) and c in demo_settings["chat_relationships"],
+        relationship_for=lambda c: demo_settings["chat_relationships"].get(c or "", demo_settings["relationship"]),
+        set_chat_relationship=lambda c, r: (
+            demo_settings["chat_relationships"].__setitem__(c, r) if r
+            else demo_settings["chat_relationships"].pop(c, None)
+        ),
         context=lambda: demo_settings["context"],
         jev_provider=lambda: demo_settings["jev_provider"],
         jev_model=lambda: demo_settings["jev_model"],

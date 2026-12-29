@@ -17,8 +17,26 @@ from core.providers import CUSTOM, DRAFT_PROVIDERS, JEV_ENV, JEV_PROVIDERS, LEGA
 _ROOT = (os.path.dirname(sys.executable) if getattr(sys, "frozen", False)
          else os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 _CONFIG = os.path.join(_ROOT, "config.json")
-_DEFAULT_RELATIONSHIP = "romantic partners"
+_DEFAULT_RELATIONSHIP = "friends"
 _DEFAULT_CONTEXT = 15  # 群聊语境需要略宽的上下文窗口（3~30）
+
+RELATIONSHIP_PRESETS: tuple[tuple[str, str], ...] = (
+    ("恋人", "romantic partners"),
+    ("朋友", "friends"),
+    ("群友", "群友"),
+    ("同事", "colleagues"),
+    ("客户", "客户"),
+    ("家人", "family"),
+)
+_REL_LABEL_MAP = {val: label for label, val in RELATIONSHIP_PRESETS}
+
+
+def relationship_label(value: str | None) -> str:
+    """将存储的关系值转成界面展示的友好中文名。"""
+    s = str(value or "").strip()
+    if not s:
+        return _REL_LABEL_MAP.get(_DEFAULT_RELATIONSHIP, "朋友")
+    return _REL_LABEL_MAP.get(s, s)
 _DEFAULT_JEV = "openrouter"
 _DEFAULT_DRAFT = "deepseek"
 _DEFAULT_THEME = "light"
@@ -52,6 +70,49 @@ def _read_str_list(name: str) -> list[str]:
 
 def relationship() -> str:
     return str(_read("relationship") or _DEFAULT_RELATIONSHIP)
+
+
+def chat_relationships() -> dict[str, str]:
+    """按会话记住的专属对话关系映射：{会话名: 关系值}。"""
+    raw = _read("chat_relationships", {})
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, str] = {}
+    for k, v in raw.items():
+        ks, vs = str(k or "").strip(), str(v or "").strip()
+        if ks and vs:
+            out[ks] = vs
+    return out
+
+
+def has_chat_relationship(chat_name: str | None) -> bool:
+    title = str(chat_name or "").strip()
+    return bool(title) and title in chat_relationships()
+
+
+def relationship_for(chat_name: str | None) -> str:
+    """读取指定会话生效的关系：优先返回该会话记住的专属关系，未设则回退全局默认关系。"""
+    title = str(chat_name or "").strip()
+    if title:
+        per = chat_relationships().get(title)
+        if per:
+            return per
+    return relationship()
+
+
+def set_chat_relationship(chat_name: str, rel: str | None) -> dict[str, str]:
+    """按会话记住或清除专属关系，立即落盘至 config.json。"""
+    title = str(chat_name or "").strip()
+    cur = chat_relationships()
+    if not title:
+        return cur
+    val = str(rel or "").strip()
+    if val:
+        cur[title] = val
+    else:
+        cur.pop(title, None)
+    save(chat_relationships_map=cur)
+    return cur
 
 
 def context() -> int:
@@ -372,6 +433,7 @@ def save(relationship_text: str | None = None, context_n: int | None = None, *,
          muted_sync_chats_list: list[str] | None = None,
          enabled_reply_chats_list: list[str] | None = None,
          muted_reply_chats_list: list[str] | None = None,
+         chat_relationships_map: dict[str, str] | None = None,
          default_companion_on_val: bool | None = None,
          default_sync_on_val: bool | None = None,
          update_repo_text: str | None = None,
@@ -423,6 +485,14 @@ def save(relationship_text: str | None = None, context_n: int | None = None, *,
     muted_sync = muted_sync_chats() if muted_sync_chats_list is None else _clean_list(muted_sync_chats_list)
     enabled_reply = enabled_reply_chats() if enabled_reply_chats_list is None else _clean_list(enabled_reply_chats_list)
     muted = muted_reply_chats() if muted_reply_chats_list is None else _clean_list(muted_reply_chats_list)
+    if chat_relationships_map is None:
+        chat_rels = chat_relationships()
+    else:
+        chat_rels = {
+            str(k).strip(): str(v).strip()
+            for k, v in chat_relationships_map.items()
+            if str(k or "").strip() and str(v or "").strip()
+        }
 
     data = {
         # 关系为空 = 只改别的开关（调试视图/同步开关那种单项保存），别把它写没了
@@ -453,6 +523,7 @@ def save(relationship_text: str | None = None, context_n: int | None = None, *,
         "muted_sync_chats": muted_sync,
         "enabled_reply_chats": enabled_reply,
         "muted_reply_chats": muted,
+        "chat_relationships": chat_rels,
     }
     lang = _read("lang") if lang_text is None else lang_text.strip().lower()
     if lang is not None:

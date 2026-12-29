@@ -517,12 +517,12 @@ def test_moments_detection_and_comment_pipeline():
     frame[170, 340:1100] = (242, 242, 242)
     # 动态内部放一块实心绿色风景照片（绝不能被误判成评论框！）
     frame[210:330, 528:780] = (34, 180, 90)
-    # 目标 1px 微信绿空心聚焦评论框 (x=528..970, y=403..501)
+    # 目标 1px 微信绿空心圆角聚焦评论框 (外框 x=528..970, y=403..501，水平直线段因 5px 圆角各缩进 5px！)
     green = (7, 193, 96)
-    frame[403, 528:971] = green
-    frame[501, 528:971] = green
-    frame[403:502, 528] = green
-    frame[403:502, 970] = green
+    frame[403, 533:966] = green
+    frame[501, 533:966] = green
+    frame[408:497, 528] = green
+    frame[408:497, 970] = green
 
     nav = moments.find_moments_nav_bar(frame)
     assert nav is not None and 78 <= nav[0] <= 84 and 78 <= nav[1] <= 82

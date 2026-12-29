@@ -169,17 +169,31 @@ def find_comment_box(full: np.ndarray, pane_x0: int, pane_x1: int) -> tuple[int,
             if bw < min_w or bw > pane_w - 8:
                 continue
 
-            # 校验左右竖边绿色覆盖率（容忍圆角上下各缩 6px，左右容忍 3px 偏移）
-            vy0, vy1 = y0 + 6, y1 - 6
-            if vy1 <= vy0 + 16:
+            # 微信评论框带 4~12px 圆角，水平直线段两端会比左右竖边缩进一个圆角半径；
+            # 因此在 [bx0-14, bx0+4] 和 [bx1-4, bx1+14] 内搜索真实左右竖边（100%~200% DPI 全兼容）
+            vy0, vy1 = y0 + 8, y1 - 8
+            if vy1 <= vy0 + 14:
                 continue
-            left_strip = mask[vy0:vy1, max(0, bx0 - 3):min(pane_w, bx0 + 4)].any(axis=1).mean()
-            right_strip = mask[vy0:vy1, max(0, bx1 - 3):min(pane_w, bx1 + 4)].any(axis=1).mean()
-            if left_strip < 0.65 or right_strip < 0.65:
+            l0, l1 = max(0, bx0 - 14), min(pane_w, bx0 + 5)
+            r0, r1 = max(0, bx1 - 4), min(pane_w, bx1 + 15)
+            if l1 <= l0 or r1 <= r0:
+                continue
+            left_cols = mask[vy0:vy1, l0:l1].mean(axis=0)
+            right_cols = mask[vy0:vy1, r0:r1].mean(axis=0)
+            left_idx = int(np.argmax(left_cols))
+            right_idx = int(np.argmax(right_cols))
+            left_strip = float(left_cols[left_idx])
+            right_strip = float(right_cols[right_idx])
+            if left_strip < 0.60 or right_strip < 0.60:
+                continue
+
+            real_x0 = l0 + left_idx
+            real_x1 = r0 + right_idx
+            if real_x1 - real_x0 < min_w:
                 continue
 
             # 校验内部空心（绝不能是实心绿色卡片/照片）
-            ix0, ix1 = bx0 + 12, bx1 - 12
+            ix0, ix1 = real_x0 + 12, real_x1 - 12
             iy0, iy1 = y0 + 10, y1 - 10
             if ix1 <= ix0 or iy1 <= iy0:
                 continue
@@ -187,8 +201,8 @@ def find_comment_box(full: np.ndarray, pane_x0: int, pane_x1: int) -> tuple[int,
             if inner_green > 0.12:
                 continue
 
-            score = float(left_strip + right_strip) * 100.0 - inner_green * 50.0 + bw * 0.01
-            rect = (px0 + bx0, 40 + y0, px0 + bx1, 40 + y1)
+            score = float(left_strip + right_strip) * 100.0 - inner_green * 50.0 + (real_x1 - real_x0) * 0.01
+            rect = (px0 + real_x0, 40 + y0, px0 + real_x1, 40 + y1)
             if best is None or score > best[0]:
                 best = (score, rect)
 

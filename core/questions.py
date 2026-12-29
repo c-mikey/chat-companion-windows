@@ -7,7 +7,9 @@ JUDGE_QUESTIONS: dict = {
         "type": "noul",
         "instructions": (
             "Is the other person's latest message meant purely literally, with no subtext? "
-            "Judge from the whole thread, not one sentence in isolation."
+            "Judge from the whole thread, not one sentence in isolation. "
+            "In a group chat, first identify the active topic the participants are discussing right now "
+            "and interpret short reactions (such as praise, agreement, or jokes) within that active topic."
         ),
         "criteria": {
             "true": (
@@ -26,6 +28,8 @@ JUDGE_QUESTIONS: dict = {
         "instructions": (
             "What is the other person's true intent in the latest message, given the full conversation? "
             "Prefer tone and context over surface wording. "
+            "In a group chat, first identify what topic the group is currently discussing before interpreting the last line; "
+            "do not misread a short reaction about a shared topic as a personal request or drag in older unrelated topics. "
             "If they are checking whether you remember something or still care, choose confirm_you_care "
             "even if the words look like a request to 'say it' or to do something. "
             "If they already accepted and closed the matter peacefully, choose close_topic. "
@@ -249,7 +253,7 @@ def guidance_text(answers: dict) -> str:
     return "判断参考（Jev 给的，起草要顺着它写，但口吻仍按我的）：\n" + "\n".join(lines)
 
 
-def build_state(messages: list, relationship: str, keep: int = 10,
+def build_state(messages: list, relationship: str, keep: int = 15,
                 reply_to: str | None = None) -> dict:
     """messages: (from, text) / (from, text, name) / dict（name 可选）。from 只认 her/me。
 
@@ -270,12 +274,21 @@ def build_state(messages: list, relationship: str, keep: int = 10,
         cleaned.append(message)
     cleaned = cleaned[-keep:]
     latest_from = cleaned[-1]["from"] if cleaned else "her"
+    is_group = any("name" in m for m in cleaned)
     chat = {
         "relationship": relationship,
         "messages": cleaned,
         "latest_from": latest_from,
-        "is_group": any("name" in m for m in cleaned),
+        "is_group": is_group,
     }
+    if is_group:
+        participants: list[str] = []
+        for m in cleaned:
+            speaker = m.get("name")
+            if speaker and speaker not in participants:
+                participants.append(speaker)
+        if participants:
+            chat["participants"] = participants
     if reply_to:
         chat["reply_to"] = str(reply_to)
     return {"chat": chat}
@@ -291,9 +304,12 @@ def build_rank_question(candidates: list[str]) -> dict:
             "type": "choice",
             "instructions": (
                 "Which candidate reply is the most appropriate next message, "
-                "given the conversation and the other person's true need? "
-                "Prefer a reply that matches the best action type. "
-                "Penalize dismissive, over-promising, or off-topic replies. "
+                "given the conversation, the active topic being discussed, and the other person's true need? "
+                "Prefer a reply that directly continues the current topic and sounds like a real person texting naturally. "
+                "In a group chat where other members are talking to each other (or @mentioning someone else), "
+                "prefer a natural peer/bystander remark and STRONGLY penalize any reply that acts bossy, "
+                "tries to shut down the topic ('散了散了', '话题就到这儿'), or pretends the user is the main protagonist. "
+                "Strongly penalize generic filler, robotic phrasing, dismissive lines, and off-topic callbacks to older threads. "
                 "If the facts are not yet confirmed, prefer the candidate that looks them up "
                 "instead of faking memory or a vague apology."
             ),

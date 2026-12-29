@@ -41,6 +41,7 @@ def run(q, hwnd, enabled, debug_on, app_key=None):
     readers = {}  # {会话名: Reader}，一个会话一套去重状态
     title, head = "", None  # 当前会话名 / 上一帧的头部像素
     last_area = None  # 上次发给父进程的 4 元组，变了才再发一次
+    last_host_theme = None  # 上次根据聊天窗底色亮度算出的主题（"light" | "dark"）
     warned = False  # 消息区识别失败是否已经报过，拖窗口时别每帧刷一条
     while True:
         if not enabled.is_set():
@@ -74,6 +75,11 @@ def run(q, hwnd, enabled, debug_on, app_key=None):
                     warned = False
                     cap.area = area  # 采集线程拿它做 diff
                     x0, y0, x1, y1, bg, y_pane = area
+                    luma = 0.299 * float(bg[0]) + 0.587 * float(bg[1]) + 0.114 * float(bg[2])
+                    host_theme = "dark" if luma < 128.0 else "light"
+                    if host_theme != last_host_theme:
+                        last_host_theme = host_theme
+                        q.put(("host_theme", host_theme))
                     rect = (x0, y0, x1, y1)
                     if rect != last_area:
                         q.put(("area", rect))

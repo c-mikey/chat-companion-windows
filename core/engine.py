@@ -5,6 +5,8 @@
 """
 from __future__ import annotations
 
+import concurrent.futures
+
 try:
     from .draft import draft_candidates
     from .jev_client import JevError, ask
@@ -24,58 +26,124 @@ def _add_usage(total: dict, one: dict | None) -> None:
 
 
 def analyze(messages: list, relationship: str, model: str | None = None,
-            timeout: float = 30, context: int = 10, provider: str = "deepseek",
+            timeout: float = 20, context: int = 15, provider: str = "deepseek",
             base_url: str | None = None, reply_to: str | None = None, style: str = "",
             thinking: bool = False, jev_provider: str = "openrouter",
-            jev_model: str | None = None) -> dict:
-    """messages: [(from, text)] from ∈ {her, me}，最新一条在最后；
-    群聊里可以带第三项 name（说这句话的人），单聊不带。
-    context: 起草和判断各看最近多少条消息（用户设置里的「参考上下文」）。
-    provider: 起草走哪家（core.providers.DRAFT_PROVIDERS），base_url 只有自定义来源要传。
-    jev_provider / jev_model: 判断和排序走哪家、哪个模型（core.providers.JEV_PROVIDERS）。
-    reply_to: 群聊里指定回复给谁；None = 正常回复。
-    style: 用户自己描述的说话风格，只影响起草。
-    thinking: 起草时是否开思考模式，只影响起草，默认关。
-    model / jev_model = None 用该来源的默认模型。
-
-    返回 {candidates, best_index, best_reply, scores, answers, usage, reply_to}。
-    scores 是每条候选的胜出概率（0~1），取自 best_reply.probabilities，取不到记 0.0。
-    只有对方最新说话时才有意义调它——是不是该触发由调用方判断（看 latest_from）。
-
-    三段式（issue #4）：先让 Jev 答 7 道判断题，把判断当小抄喂给起草，最后 Jev 只排序。
-    判断那次挂了就退回老路：盲起草 + 判断和排序一次问完，行为跟以前一样。usage 是两次之和。
+            jev_model: str | None = None,
+            extra_samples: list[str] | None = None,
+            persona_note: str = "",
+            on_partial=None,
+            cli_agent: str | None = None,
+            use_jev: bool = True) -> dict:
+    """支持两种驱动：
+    1. API Key 模式（支持极速并行 on_partial：DeepSeek 起草与 Jev 并行，1~2 秒先出结果）；
+    2. CLI Agent 免 Key 模式（cli_agent 非空）：直接调用本地已登录的大厂 Agent CLI 一站式产出高质量 3 条候选；
+    同时：多人微信群聊不再强制依赖 1 对 1 恋爱口径的 Jev 7 题小抄，避免把群友间闲聊误判成「结束话题/留白」。
     """
     state = build_state(messages, relationship, keep=context, reply_to=reply_to)
+    is_group = bool((state.get("chat") or {}).get("is_group"))
     usage: dict = {}
     answers: dict = {}
     judged = False
-    try:
-        first = ask(state, dict(JUDGE_QUESTIONS), timeout=timeout,
-                    provider=jev_provider, model=jev_model)
-        answers = first.get("answers") or {}
-        _add_usage(usage, first.get("usage"))
-        judged = True
-    except JevError:
-        pass  # 退回盲起草 + 老的一次合问；错误不打日志（里面可能带请求内容）
 
-    candidates = draft_candidates(messages, relationship, provider=provider, model=model,
-                                  base_url=base_url, timeout=timeout, keep=context,
-                                  reply_to=reply_to, style=style, thinking=thinking,
-                                  guidance=guidance_text(answers) if judged else None)
-    if not candidates:  # 注入过滤可以把起草结果全扔掉；接着取 [0] 会 IndexError
-        raise JevError("起草结果没有可用候选回复")
+    # 未开启 Jev 裁判时：无论 API Key 还是 CLI Agent，直接一站式极速产出按推荐度排好的 3 条候选
+    if not use_jev:
+        candidates = draft_candidates(
+            messages, relationship, provider=provider, model=model,
+            base_url=base_url, timeout=max(timeout, 25) if cli_agent else timeout,
+            keep=context, reply_to=reply_to, style=style, thinking=thinking,
+            guidance=None, extra_samples=extra_samples, persona_note=persona_note,
+            cli_agent=cli_agent,
+        )
+        if not candidates:
+            raise JevError("起草结果没有可用候选回复")
+        return {
+            "candidates": candidates,
+            "best_index": 0,
+            "best_reply": candidates[0],
+            "scores": [0.0] * len(candidates),
+            "answers": {},
+            "usage": {},
+            "reply_to": reply_to,
+        }
 
-    questions = {} if judged else dict(JUDGE_QUESTIONS)
-    if len(candidates) >= 2:  # 起草只给了 1 条就没什么可排的，判断题照问
+    if on_partial is not None:
+        # 极速并行路径：起草（API 或 CLI）与 Jev 判断同时发出，起草完成即先展示草稿
+        def _run_draft():
+            return draft_candidates(
+                messages, relationship, provider=provider, model=model,
+                base_url=base_url, timeout=max(timeout, 25) if cli_agent else timeout,
+                keep=context, reply_to=reply_to, style=style, thinking=thinking,
+                guidance=None, extra_samples=extra_samples, persona_note=persona_note,
+                cli_agent=cli_agent,
+            )
+
+        def _run_judge():
+            if is_group:
+                # 群聊跳过 1 对 1 恋爱口径 7 题，省 1 次海外调用且避免误判「平和结束话题」
+                return None
+            try:
+                return ask(state, dict(JUDGE_QUESTIONS), timeout=min(timeout, 12),
+                           provider=jev_provider, model=jev_model)
+            except JevError:
+                return None
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            f_draft = pool.submit(_run_draft)
+            f_judge = pool.submit(_run_judge)
+            candidates = f_draft.result()
+            if not candidates:
+                raise JevError("起草结果没有可用候选回复")
+            try:
+                on_partial({
+                    "candidates": candidates,
+                    "best_index": 0,
+                    "best_reply": candidates[0],
+                    "scores": [0.0] * len(candidates),
+                    "answers": {},
+                    "usage": {},
+                    "reply_to": reply_to,
+                    "partial": True,
+                })
+            except Exception:
+                pass
+            first = f_judge.result()
+            if first:
+                answers = first.get("answers") or {}
+                _add_usage(usage, first.get("usage"))
+                judged = True
+    else:
+        if not is_group:
+            try:
+                first = ask(state, dict(JUDGE_QUESTIONS), timeout=timeout,
+                            provider=jev_provider, model=jev_model)
+                answers = first.get("answers") or {}
+                _add_usage(usage, first.get("usage"))
+                judged = True
+            except JevError:
+                pass
+
+        candidates = draft_candidates(messages, relationship, provider=provider, model=model,
+                                      base_url=base_url, timeout=max(timeout, 25) if cli_agent else timeout,
+                                      keep=context, reply_to=reply_to, style=style, thinking=thinking,
+                                      guidance=guidance_text(answers) if (judged and not is_group) else None,
+                                      extra_samples=extra_samples,
+                                      persona_note=persona_note,
+                                      cli_agent=cli_agent)
+        if not candidates:
+            raise JevError("起草结果没有可用候选回复")
+
+    questions = {} if (judged or is_group) else dict(JUDGE_QUESTIONS)
+    if len(candidates) >= 2:
         questions.update(build_rank_question(candidates))
     if questions:
         try:
-            second = ask(state, questions, timeout=timeout,
+            second = ask(state, questions, timeout=min(timeout, 12),
                          provider=jev_provider, model=jev_model)
         except JevError:
-            if not judged:  # 老路只有这一次调用，挂了就是挂了
+            if not judged and not is_group and on_partial is None:
                 raise
-            second = {}  # 判断还在，只是没排上序：下面按第一条推荐
+            second = {}
         answers = {**answers, **(second.get("answers") or {})}
         _add_usage(usage, second.get("usage"))
 

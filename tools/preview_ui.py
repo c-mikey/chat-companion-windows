@@ -112,35 +112,56 @@ def main() -> int:
 
     # 演示里：判断走 OpenRouter，起草走 DeepSeek 官网；全程就两把 key，都当「已配置」
     configured = "" if args.state == "setup" else "demo-key"
-    demo_settings = {"relationship": "friends", "context": 10,
+    demo_settings = {"relationship": "friends", "context": 15,
                      "jev_key": configured, "llm_key": configured,
                      "jev_provider": "openrouter", "jev_model": "typesafe/jev-1.13",
                      "draft_provider": "deepseek", "draft_model": "deepseek-flash",
                      "draft_base_url": "", "reply_target": True,
                      "style": "话少，基本不用标点，急了才发感叹号", "thinking": False,
-                     "check_update": True, "debug_view": args.state == "debug"}
+                     "check_update": True, "update_repo": "jev-chat/jev-chat-windows",
+                     "collected_dir": settings.default_collected_dir(),
+                     "glow_border": True, "group_noise_filter": True, "protect_pending_reply": True,
+                     "persona_learning": True, "connection_mode": "api", "cli_agent": "codex", "cli_model": "",
+                     "debug_view": args.state == "debug", "theme": "light",
+                     "sync_chats": [_CHAT], "muted_reply_chats": []}
 
     def save_demo_settings(relationship_text=None, context_n=None, *, jev_provider_text=None,
                            jev_key_text=None, jev_model_text=None, draft_provider_text=None,
                            llm_key_text=None, draft_model_text=None, draft_base_url_text=None,
                            reply_target_on=None, style_text=None, thinking_on=None,
-                           check_update_on=None, debug_view_on=None):
+                           check_update_on=None, debug_view_on=None, lang_text=None,
+                           theme_text=None, sync_chats_list=None, muted_reply_chats_list=None,
+                           update_repo_text=None, collected_dir_text=None, glow_border_on=None,
+                           group_noise_filter_on=None, protect_pending_reply_on=None,
+                           persona_learning_on=None, connection_mode_text=None,
+                           cli_agent_text=None, cli_model_text=None):
         if relationship_text:
             demo_settings["relationship"] = relationship_text
         if context_n is not None:
             demo_settings["context"] = context_n
         for name, value in (("jev_provider", jev_provider_text), ("jev_model", jev_model_text),
                             ("draft_provider", draft_provider_text), ("draft_model", draft_model_text),
-                            ("draft_base_url", draft_base_url_text), ("style", style_text)):
+                            ("draft_base_url", draft_base_url_text), ("style", style_text),
+                            ("theme", theme_text), ("update_repo", update_repo_text),
+                            ("collected_dir", collected_dir_text),
+                            ("connection_mode", connection_mode_text),
+                            ("cli_agent", cli_agent_text), ("cli_model", cli_model_text)):
             if value is not None:
                 demo_settings[name] = value
         for name, key in (("jev_key", jev_key_text), ("llm_key", llm_key_text)):
             if key:
                 demo_settings[name] = key
         for name, value in (("reply_target", reply_target_on), ("thinking", thinking_on),
-                            ("check_update", check_update_on), ("debug_view", debug_view_on)):
+                            ("check_update", check_update_on), ("debug_view", debug_view_on),
+                            ("glow_border", glow_border_on), ("group_noise_filter", group_noise_filter_on),
+                            ("protect_pending_reply", protect_pending_reply_on),
+                            ("persona_learning", persona_learning_on)):
             if value is not None:
                 demo_settings[name] = bool(value)
+        if sync_chats_list is not None:
+            demo_settings["sync_chats"] = list(sync_chats_list)
+        if muted_reply_chats_list is not None:
+            demo_settings["muted_reply_chats"] = list(muted_reply_chats_list)
 
     def fake_jev_models(provider, key, timeout=10):
         """演示不联网：给一小撮假模型，让「获取模型」按钮在本地也走得通。"""
@@ -172,7 +193,30 @@ def main() -> int:
         style=lambda: demo_settings["style"],
         thinking=lambda: demo_settings["thinking"],
         check_update=lambda: demo_settings["check_update"],
+        update_repo=lambda: demo_settings["update_repo"],
+        collected_dir=lambda: demo_settings["collected_dir"] or settings.default_collected_dir(),
+        glow_border=lambda: demo_settings["glow_border"],
+        group_noise_filter=lambda: demo_settings["group_noise_filter"],
+        protect_pending_reply=lambda: demo_settings["protect_pending_reply"],
+        persona_learning=lambda: demo_settings["persona_learning"],
+        connection_mode=lambda: demo_settings["connection_mode"],
+        cli_agent=lambda: demo_settings["cli_agent"],
+        cli_model=lambda: demo_settings["cli_model"],
         debug_view=lambda: demo_settings["debug_view"],
+        theme=lambda: demo_settings["theme"],
+        set_theme=lambda m: demo_settings.__setitem__("theme", m),
+        sync_chats=lambda: list(demo_settings["sync_chats"]),
+        is_chat_synced=lambda c: c in demo_settings["sync_chats"],
+        set_chat_synced=lambda c, on: (
+            demo_settings["sync_chats"].append(c) if (on and c not in demo_settings["sync_chats"])
+            else (demo_settings["sync_chats"].remove(c) if (not on and c in demo_settings["sync_chats"]) else None)
+        ),
+        muted_reply_chats=lambda: list(demo_settings["muted_reply_chats"]),
+        is_chat_reply_muted=lambda c: c in demo_settings["muted_reply_chats"],
+        set_chat_reply_muted=lambda c, m: (
+            demo_settings["muted_reply_chats"].append(c) if (m and c not in demo_settings["muted_reply_chats"])
+            else (demo_settings["muted_reply_chats"].remove(c) if (not m and c in demo_settings["muted_reply_chats"]) else None)
+        ),
         save=save_demo_settings,
     ):
         from PySide6.QtCore import QTimer
@@ -218,8 +262,11 @@ def main() -> int:
                 ov.set_status("演示模式：分析失败，请检查网络和密钥，等待下一条消息后重试。", kind="error")
             elif args.state == "settings":
                 ov.open_settings()
+                shot = ov.settings_win
             elif args.state == "paused":
                 ov.set_capture(False)
+            elif args.state == "ready":
+                shot = ov.lyrics
 
         exit_code = 0
         if target is not None:

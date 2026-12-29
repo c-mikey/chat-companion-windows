@@ -1,127 +1,153 @@
 # -*- coding: utf-8 -*-
-"""浅色置顶回复助手：回复建议和独立设置页。发送始终由用户确认。"""
+"""蓝紫微光流线凹角侧耳 + 1.5px 蓝紫渐变细框 + 方案 D 歌词建议条 + 横向分标签设置窗 + 系统托盘后台常驻。
+
+硬约束不变：发送永远由用户手动确认；不 hook/不注入微信；两把 API key 只存环境变量。
+"""
+from __future__ import annotations
+
+import ctypes
 import os
-import sys
 import threading
 from datetime import datetime
 from math import isfinite
 from types import SimpleNamespace
 
-from PySide6.QtCore import QObject, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QFont, QPixmap
+from PySide6.QtCore import QObject, QPoint, QPointF, QRectF, Qt, QTimer, Signal
+from PySide6.QtGui import (
+    QAction, QBrush, QColor, QFont, QIcon, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap,
+)
 from PySide6.QtWidgets import (
-    QApplication, QFrame, QHBoxLayout, QLabel, QPushButton, QSizeGrip, QSizePolicy,
-    QStackedWidget, QVBoxLayout, QWidget,
+    QApplication, QFileDialog, QFrame, QGridLayout, QHBoxLayout, QLabel, QMenu, QPushButton,
+    QSizePolicy, QStackedWidget, QSystemTrayIcon, QVBoxLayout, QWidget,
 )
 from qfluentwidgets import (
-    BodyLabel, CardWidget, CheckBox, ComboBox, EditableComboBox, FluentIcon as FIF,
-    HyperlinkButton, IndeterminateProgressBar, LineEdit, PasswordLineEdit, PlainTextEdit,
-    PrimaryPushButton, PushButton, ScrollArea, SpinBox, SwitchButton, Theme, TransparentToolButton,
+    BodyLabel, CardWidget, CheckBox, ComboBox, EditableComboBox, HyperlinkButton, LineEdit,
+    PasswordLineEdit, PlainTextEdit, PrimaryPushButton, PushButton, SpinBox, SwitchButton, Theme,
     setCustomStyleSheet, setFont, setTheme, setThemeColor,
 )
 
-from app import i18n, settings
-from app.version import VERSION
-from core import jev_client, llm, providers
-from core.questions import CHOICE_LABELS
+from app import collector, i18n, persona, settings, window_track
+from app.settings_win import SettingsWindow
 from app.i18n import LANGUAGES, T, bind
+from app.version import VERSION
+from core import cli_agents, jev_client, llm, providers
+from core.questions import CHOICE_LABELS
 
 _LOG_LINES = 300
-_MUTED = "#68776f"
-_GREEN = "#18794e"
+_GREEN = "#07c160"
+_BLUE = "#3b82f6"
+_INDIGO = "#6366f1"
+_PURPLE = "#a855f7"
+
 _RELATIONSHIPS = [
     ("恋人", "romantic partners"), ("朋友", "friends"), ("同事", "colleagues"),
     ("家人", "family"), ("自定义", None),
 ]
 
+_THEMES = {
+    "light": {
+        "ear_fill": QColor(255, 255, 255, 246),
+        "card": "#ffffff",
+        "win_bg": "#f5f7fa",
+        "nav_bg": "#eef1f6",
+        "border": "rgba(99, 102, 241, 46)",
+        "border_subtle": "rgba(15, 23, 42, 24)",
+        "divider": QColor(15, 23, 42, 20),
+        "text": "#374151",
+        "text_strong": "#111827",
+        "muted": "#6b7280",
+        "icon": "#4b5563",
+        "active_pill": QColor(239, 246, 255, 235),
+        "active_fg": "#3b82f6",
+        "hover_pill": QColor(15, 23, 42, 14),
+        "hover_css": "rgba(15, 23, 42, 14)",
+        "accent": "#07c160",
+        "accent_text": "#059669",
+        "accent_bg": "rgba(7, 193, 96, 22)",
+        "accent_border": "rgba(7, 193, 96, 86)",
+        "mibo": "#3b82f6",
+        "mibo_bg": "rgba(59, 130, 246, 24)",
+        "warn": "#d97706",
+        "warn_bg": "rgba(217, 119, 6, 26)",
+        "danger": "#dc2626",
+        "danger_bg": "rgba(220, 38, 38, 24)",
+        "gray_dot": "#9ca3af",
+        "pill_bg": "rgba(255, 255, 255, 248)",
+    },
+    "dark": {
+        "ear_fill": QColor(26, 29, 36, 244),
+        "card": "#21252e",
+        "win_bg": "#171a21",
+        "nav_bg": "#1c2028",
+        "border": "rgba(139, 92, 246, 78)",
+        "border_subtle": "rgba(255, 255, 255, 28)",
+        "divider": QColor(255, 255, 255, 22),
+        "text": "#d1d5db",
+        "text_strong": "#f3f4f6",
+        "muted": "#9ca3af",
+        "icon": "#a1a1aa",
+        "active_pill": QColor(99, 102, 241, 46),
+        "active_fg": "#93c5fd",
+        "hover_pill": QColor(255, 255, 255, 18),
+        "hover_css": "rgba(255, 255, 255, 18)",
+        "accent": "#22c55e",
+        "accent_text": "#4ade80",
+        "accent_bg": "rgba(34, 197, 94, 38)",
+        "accent_border": "rgba(34, 197, 94, 102)",
+        "mibo": "#60a5fa",
+        "mibo_bg": "rgba(96, 165, 250, 38)",
+        "warn": "#fbbf24",
+        "warn_bg": "rgba(251, 191, 36, 36)",
+        "danger": "#f87171",
+        "danger_bg": "rgba(248, 113, 113, 38)",
+        "gray_dot": "#64748b",
+        "pill_bg": "rgba(26, 29, 36, 246)",
+    },
+}
 
-def _choice(answers, name):
+
+def _choice(answers: dict, name: str) -> str:
     return T(CHOICE_LABELS[name].get((answers.get(name) or {}).get("choice"), "暂未判断"))
 
 
-def _mp_banner_path() -> str:
-    """打包后在 _MEIPASS/docs，源码跑在仓库 docs/。"""
-    root = getattr(sys, "_MEIPASS", os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-    return os.path.join(root, "docs", "wechat-mp.png")
+def _bp_gradient(x0: float, y0: float, x1: float, y1: float) -> QLinearGradient:
+    g = QLinearGradient(QPointF(x0, y0), QPointF(x1, y1))
+    g.setColorAt(0.0, QColor(_BLUE))
+    g.setColorAt(0.55, QColor(_INDIGO))
+    g.setColorAt(1.0, QColor(_PURPLE))
+    return g
 
 
-class _MpBanner(QLabel):
-    """公众号长条横幅，宽度跟着设置页走，高度按原图比例。"""
-
-    def __init__(self, path, parent=None):
-        super().__init__(parent)
-        self._src = QPixmap(path)
-        self._shown = 0
-        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
-
-    def hasHeightForWidth(self):
-        return True
-
-    def heightForWidth(self, w):
-        if self._src.isNull() or w <= 0 or self._src.width() <= 0:
-            return 0
-        return max(1, round(w * self._src.height() / self._src.width()))
-
-    def resizeEvent(self, event):
-        super().resizeEvent(event)
-        w = self.width()
-        if w <= 0 or w == self._shown or self._src.isNull():
-            return
-        h = self.heightForWidth(w)
-        self._shown = w
-        self.setPixmap(self._src.scaled(w, h, Qt.KeepAspectRatio, Qt.SmoothTransformation))
-        if self.height() != h:
-            self.setFixedHeight(h)
+def _make_tray_icon() -> QIcon:
+    """绘制一枚高分辨率蓝紫渐变圆角图标供系统托盘与设置窗使用。"""
+    pm = QPixmap(64, 64)
+    pm.fill(Qt.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.Antialiasing)
+    p.setPen(Qt.NoPen)
+    p.setBrush(QBrush(_bp_gradient(0, 0, 64, 64)))
+    p.drawRoundedRect(QRectF(4, 4, 56, 56), 15, 15)
+    pen = QPen(QColor("#ffffff"), 3.6, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
+    p.setPen(pen)
+    p.setBrush(Qt.NoBrush)
+    p.drawRoundedRect(QRectF(17, 19, 30, 22), 7, 7)
+    p.drawLine(25, 41, 20, 47)
+    p.drawLine(20, 47, 30, 41)
+    p.setPen(Qt.NoPen)
+    p.setBrush(QColor("#ffffff"))
+    for dx in (-6, 0, 6):
+        p.drawEllipse(QPointF(32 + dx, 30), 2.1, 2.1)
+    p.end()
+    return QIcon(pm)
 
 
-class _FitCombo(ComboBox):
-    """长名字不撑开窄布局。按钮上按当前宽度省略；条目仍是全文，findText 靠它。"""
-
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self._full = ""
-        self.setMinimumWidth(0)
-        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
-
-    def setText(self, text):
-        self._full = text or ""
-        QPushButton.setText(self, self._elide(self._full))
-        if self._full and self.text() != self._full:
-            self.setToolTip(self._full)
-
-    def setPlaceholderText(self, text):
-        index = self.currentIndex()
-        super().setPlaceholderText(text)
-        # Fluent ComboBox 会连第 0 项一起覆盖；重译占位文案时保留当前会话。
-        if index >= 0:
-            self.setCurrentIndex(index)
-            self.setText(self.itemText(index))
-
-    def minimumSizeHint(self):
-        hint = QPushButton.minimumSizeHint(self)
-        return QSize(48, hint.height())
-
-    def resizeEvent(self, event):
-        super().resizeEvent(event)
-        shown = self._elide(self._full)
-        if shown != self.text():
-            QPushButton.setText(self, shown)
-        if self._full and shown != self._full:
-            self.setToolTip(self._full)
-
-    def _elide(self, text):
-        # 右侧箭头大约 28px。还没排上版时先按一个窄宽度省略，避免最小宽度被整句名字撑开。
-        avail = self.width() - 36 if self.width() > 64 else 120
-        return self.fontMetrics().elidedText(text, Qt.ElideRight, max(24, avail))
-
-
-def _label(text="", size=14, color=None, bold=False, parent=None):
+def _label(text="", size=13, color=None, bold=False, parent=None):
     label = BodyLabel(text, parent)
     label.setTextFormat(Qt.PlainText)
     label.setWordWrap(True)
     label.setMinimumWidth(0)
     label.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
-    setFont(label, size, QFont.DemiBold if bold else QFont.Normal)
+    setFont(label, int(size), QFont.DemiBold if bold else QFont.Normal)
     if color:
         qss = f"BodyLabel {{ color: {color}; background: transparent; }}"
         setCustomStyleSheet(label, qss, qss)
@@ -132,947 +158,1769 @@ def _tlabel(source, *args, **kwargs):
     return bind(_label("", *args, **kwargs), source)
 
 
-def _tool(icon, title, callback, parent=None):
-    button = TransparentToolButton(icon, parent)
-    button.setFixedSize(32, 32)
-    bind(button, title, "setToolTip")
-    bind(button, title, "setAccessibleName")
-    button.clicked.connect(callback)
-    return button
-
-
-class _Surface(CardWidget):
-    def __init__(self, parent=None, accent=False):
-        self.accent = accent
-        super().__init__(parent)
-        self.setBorderRadius(12)
-        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
-
-    def _normalBackgroundColor(self):
-        return QColor("#edf7f0" if self.accent else "#ffffff")
-
-    def _hoverBackgroundColor(self):
-        return self._normalBackgroundColor()
-
-    def _pressedBackgroundColor(self):
-        return self._normalBackgroundColor()
-
-
 class _Fetched(QObject):
-    """取模型列表的后台线程 → 主线程：哪一组（SimpleNamespace）、取回来的模型 id、失败原因（成功是空串）。
-    Qt 不让跨线程碰控件，信号是跨线程唯一干净的路。"""
     done = Signal(object, list, str)
 
 
-class _TitleBar(QWidget):
-    """只有标题栏可拖动，选择正文或按按钮不会意外移动窗口。"""
-    def __init__(self, parent):
+class _CliWorkerSignal(QObject):
+    install_done = Signal(str, bool, str)
+    test_done = Signal(str, bool, str)
+    progress = Signal(str)
+
+
+class _GlowFrame(QWidget):
+    """贴合微信外缘的 1.5px 蓝紫渐变极细空心边框：
+    - 100% 鼠标穿透，不拦截任何点击；
+    - 不再强制 TOPMOST（改为严格跟随微信 Z 轴图层，绝不凌驾于贴图/截图或遮挡窗口之上）；
+    - 与流线侧耳衔接的一段自动断开留口，合成一整条无缝连续外轮廓，彻底消除窗口与侧耳之间的竖线！
+    """
+
+    def __init__(self):
+        super().__init__()
+        self._clickthrough_applied = False
+        self._notch: tuple[str, float, float] | None = None  # (side, local_y0, local_y1)
+        self.setWindowFlags(
+            Qt.Tool | Qt.FramelessWindowHint | Qt.WindowTransparentForInput
+        )
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        self.setAttribute(Qt.WA_ShowWithoutActivating, True)
+
+    def set_notch(self, notch: tuple[str, float, float] | None):
+        if self._notch != notch:
+            self._notch = notch
+            self.update()
+
+    def _ensure_win32_clickthrough(self):
+        if self._clickthrough_applied:
+            return
+        try:
+            hwnd = int(self.winId())
+            GWL_EXSTYLE = -20
+            WS_EX_LAYERED = 0x00080000
+            WS_EX_TRANSPARENT = 0x00000020
+            WS_EX_NOACTIVATE = 0x08000000
+            u32 = ctypes.windll.user32
+            get_wl = getattr(u32, "GetWindowLongPtrW", u32.GetWindowLongW)
+            set_wl = getattr(u32, "SetWindowLongPtrW", u32.SetWindowLongW)
+            get_wl.argtypes = (ctypes.c_void_p, ctypes.c_int)
+            get_wl.restype = ctypes.c_ssize_t
+            set_wl.argtypes = (ctypes.c_void_p, ctypes.c_int, ctypes.c_ssize_t)
+            set_wl.restype = ctypes.c_ssize_t
+            style = get_wl(ctypes.c_void_p(hwnd), GWL_EXSTYLE)
+            set_wl(ctypes.c_void_p(hwnd), GWL_EXSTYLE,
+                   style | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE)
+            self._clickthrough_applied = True
+        except Exception:
+            pass
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._ensure_win32_clickthrough()
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        x0, y0 = 1.0, 1.0
+        x1, y1 = float(self.width()) - 1.0, float(self.height()) - 1.0
+        rad = 8.0
+        pen = QPen(QBrush(_bp_gradient(x0, y0, x1, y1)), 1.5, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
+        p.setPen(pen)
+        p.setBrush(Qt.NoBrush)
+
+        if not self._notch or self._notch[0] not in ("right", "left"):
+            p.drawRoundedRect(QRectF(x0, y0, x1 - x0, y1 - y0), rad, rad)
+            return
+
+        side, ny0, ny1 = self._notch
+        ny0 = max(y0 + rad, min(ny0, y1 - rad))
+        ny1 = max(ny0, min(ny1, y1 - rad))
+        path = QPainterPath()
+        if side == "right":
+            # 从右侧开口下沿出发 → 底边 → 左边 → 顶边 → 回到右侧开口上沿（开口段不画竖线！）
+            path.moveTo(x1, ny1)
+            path.lineTo(x1, y1 - rad)
+            path.arcTo(QRectF(x1 - 2 * rad, y1 - 2 * rad, 2 * rad, 2 * rad), 0, -90)
+            path.lineTo(x0 + rad, y1)
+            path.arcTo(QRectF(x0, y1 - 2 * rad, 2 * rad, 2 * rad), -90, -90)
+            path.lineTo(x0, y0 + rad)
+            path.arcTo(QRectF(x0, y0, 2 * rad, 2 * rad), 180, -90)
+            path.lineTo(x1 - rad, y0)
+            path.arcTo(QRectF(x1 - 2 * rad, y0, 2 * rad, 2 * rad), 90, -90)
+            path.lineTo(x1, ny0)
+        else:
+            # 左侧开口：从左侧开口上沿出发 → 顶边 → 右边 → 底边 → 回到左侧开口下沿
+            path.moveTo(x0, ny0)
+            path.lineTo(x0, y0 + rad)
+            path.arcTo(QRectF(x0, y0, 2 * rad, 2 * rad), 180, -90)
+            path.lineTo(x1 - rad, y0)
+            path.arcTo(QRectF(x1 - 2 * rad, y0, 2 * rad, 2 * rad), 90, -90)
+            path.lineTo(x1, y1 - rad)
+            path.arcTo(QRectF(x1 - 2 * rad, y1 - 2 * rad, 2 * rad, 2 * rad), 0, -90)
+            path.lineTo(x0 + rad, y1)
+            path.arcTo(QRectF(x0, y1 - 2 * rad, 2 * rad, 2 * rad), -90, -90)
+            path.lineTo(x0, ny1)
+        p.drawPath(path)
+
+
+class _AppleIconBtn(QPushButton):
+    """苹果风细线条按钮：1.15px 极细矢量图标 + 柔和圆角选中底块 + 4.5px 状态微点 + 轻量文字。"""
+
+    def __init__(self, kind: str, text: str, parent=None):
         super().__init__(parent)
-        self._drag = None
+        self._kind = kind
+        self._text = text
+        self._dot_color: str | None = None
+        self._active = False
+        self._muted = False
+        self._hovered = False
+        self._theme = "light"
+        self.setFixedSize(34, 38)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setFocusPolicy(Qt.NoFocus)
+
+    def set_state(self, text: str | None = None, dot_color: str | None = None,
+                  active: bool = False, muted: bool = False):
+        if text is not None:
+            self._text = text
+        self._dot_color = dot_color
+        self._active = active
+        self._muted = muted
+        self.update()
+
+    def set_theme(self, mode: str):
+        self._theme = mode
+        self.update()
+
+    def enterEvent(self, event):
+        self._hovered = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self._hovered = False
+        self.update()
+        super().leaveEvent(event)
+
+    def paintEvent(self, event):
+        pal = _THEMES[self._theme]
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        r = QRectF(self.rect()).adjusted(1, 1, -1, -1)
+
+        if self._active:
+            p.setPen(Qt.NoPen)
+            p.setBrush(pal["active_pill"])
+            p.drawRoundedRect(r, 8.0, 8.0)
+        elif self._hovered:
+            p.setPen(Qt.NoPen)
+            p.setBrush(pal["hover_pill"])
+            p.drawRoundedRect(r, 8.0, 8.0)
+
+        if self._muted:
+            p.setOpacity(0.48)
+
+        stroke_color = QColor(pal["active_fg"] if self._active else pal["icon"])
+        pen = QPen(stroke_color, 1.15, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
+        p.setPen(pen)
+        p.setBrush(Qt.NoBrush)
+
+        cx, cy = r.center().x(), r.top() + 12.5
+        if self._kind == "chat":
+            # 精致细线条气泡（暂停画极细斜线）
+            p.drawRoundedRect(QRectF(cx - 6.4, cy - 5.1, 12.8, 9.6), 3.2, 3.2)
+            p.drawLine(QPointF(cx - 2.4, cy + 4.5), QPointF(cx - 4.4, cy + 6.7))
+            p.drawLine(QPointF(cx - 4.4, cy + 6.7), QPointF(cx - 0.5, cy + 4.5))
+            if self._muted:
+                p.drawLine(QPointF(cx - 6.6, cy - 5.2), QPointF(cx + 6.6, cy + 5.6))
+            else:
+                p.setPen(Qt.NoPen)
+                p.setBrush(stroke_color)
+                for dx in (-2.6, 0.0, 2.6):
+                    p.drawEllipse(QPointF(cx + dx, cy - 0.3), 0.85, 0.85)
+        elif self._kind == "sync":
+            # 纤细双弧同步符号（关闭时与伴聊统一加精致禁止斜线）
+            arc_r = QRectF(cx - 5.9, cy - 5.9, 11.8, 11.8)
+            p.drawArc(arc_r, 32 * 16, 128 * 16)
+            p.drawArc(arc_r, 212 * 16, 128 * 16)
+            p.drawLine(QPointF(cx + 5.0, cy - 4.7), QPointF(cx + 5.8, cy - 2.0))
+            p.drawLine(QPointF(cx + 5.0, cy - 4.7), QPointF(cx + 2.4, cy - 3.9))
+            p.drawLine(QPointF(cx - 5.0, cy + 4.7), QPointF(cx - 5.8, cy + 2.0))
+            p.drawLine(QPointF(cx - 5.0, cy + 4.7), QPointF(cx - 2.4, cy + 3.9))
+            if self._muted:
+                p.drawLine(QPointF(cx - 6.4, cy - 5.6), QPointF(cx + 6.4, cy + 5.6))
+        elif self._kind == "settings":
+            # 极简三条苹果风滑块线
+            for dy, kx in ((-3.9, -1.9), (0.0, 2.4), (3.9, -0.7)):
+                p.drawLine(QPointF(cx - 6.0, cy + dy), QPointF(cx + 6.0, cy + dy))
+                p.setBrush(pal["ear_fill"])
+                p.drawEllipse(QPointF(cx + kx, cy + dy), 1.7, 1.7)
+                p.setBrush(Qt.NoBrush)
+
+        # 轻量精致文字
+        txt_color = QColor(pal["active_fg"] if self._active else pal["muted"])
+        p.setPen(txt_color)
+        font = QFont(self.font())
+        font.setPointSizeF(7.6)
+        font.setWeight(QFont.Normal)
+        p.setFont(font)
+        p.drawText(QRectF(0, 23.0, self.width(), 13.5), Qt.AlignCenter, self._text)
+
+        # 右上角 4.4px 微点
+        p.setOpacity(1.0)
+        if self._dot_color:
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor(self._dot_color))
+            p.drawEllipse(QPointF(self.width() - 5.2, 5.2), 2.2, 2.2)
+
+
+class _MiniVectorBtn(QPushButton):
+    """底部极细自绘矢量微按钮（太阳/月亮 & 折叠箭头），告别粗糙 Unicode 符号。"""
+
+    def __init__(self, kind: str, parent=None):
+        super().__init__(parent)
+        self._kind = kind  # "sun" | "moon" | "fold_right" | "fold_left"
+        self._theme = "light"
+        self._hovered = False
+        self.setFixedSize(26, 16)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setFocusPolicy(Qt.NoFocus)
+
+    def set_kind(self, kind: str):
+        self._kind = kind
+        self.update()
+
+    def set_theme(self, mode: str):
+        self._theme = mode
+        self.update()
+
+    def enterEvent(self, event):
+        self._hovered = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self._hovered = False
+        self.update()
+        super().leaveEvent(event)
+
+    def paintEvent(self, event):
+        pal = _THEMES[self._theme]
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        if self._hovered:
+            p.setPen(Qt.NoPen)
+            p.setBrush(pal["hover_pill"])
+            p.drawRoundedRect(QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5), 5, 5)
+        pen = QPen(QColor(pal["icon"] if self._hovered else pal["muted"]), 1.15,
+                   Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
+        p.setPen(pen)
+        p.setBrush(Qt.NoBrush)
+        cx, cy = self.width() / 2.0, self.height() / 2.0
+        if self._kind == "sun":
+            p.drawEllipse(QPointF(cx, cy), 2.6, 2.6)
+            for dx, dy in ((0, -5.0), (0, 5.0), (-5.0, 0), (5.0, 0),
+                           (-3.6, -3.6), (3.6, -3.6), (-3.6, 3.6), (3.6, 3.6)):
+                p.drawLine(QPointF(cx + dx * 0.72, cy + dy * 0.72), QPointF(cx + dx, cy + dy))
+        elif self._kind == "moon":
+            path = QPainterPath()
+            path.arcMoveTo(QRectF(cx - 4.4, cy - 4.4, 8.8, 8.8), 60)
+            path.arcTo(QRectF(cx - 4.4, cy - 4.4, 8.8, 8.8), 60, 235)
+            path.arcTo(QRectF(cx - 1.4, cy - 5.2, 7.6, 7.6), 270, -175)
+            p.drawPath(path)
+        elif self._kind == "fold_right":
+            p.drawLine(QPointF(cx + 1.5, cy - 3.2), QPointF(cx - 1.8, cy))
+            p.drawLine(QPointF(cx - 1.8, cy), QPointF(cx + 1.5, cy + 3.2))
+        elif self._kind == "fold_left":
+            p.drawLine(QPointF(cx - 1.5, cy - 3.2), QPointF(cx + 1.8, cy))
+            p.drawLine(QPointF(cx + 1.8, cy), QPointF(cx - 1.5, cy + 3.2))
+
+
+class _DockedRail(QWidget):
+    """样式 2 蓝紫微光流线凹角侧耳 + 样式 3 箭头水滴折叠拉耳。"""
+
+    def __init__(self, owner: "Overlay"):
+        super().__init__()
+        self.owner = owner
+        self._theme = owner._theme
+        self._side = "right"
+        self._collapsed = False
+        self._paused = False
+        self._glow_enabled = settings.glow_border()
+        self._drag_pos: QPoint | None = None
+        self._manual_offset: QPoint | None = None
+        self._hovered = False
+        self._grad_span: tuple[float, float, float, float] | None = None  # 与宿主边框对齐的全局渐变映射
+
+        self.setWindowTitle("Jev 伴聊")
+        # 取消强行 TOPMOST，交由 sync_z_order_with_host 严格绑定在微信所在图层
+        self.setWindowFlags(Qt.Tool | Qt.FramelessWindowHint)
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WA_ShowWithoutActivating, True)
+        self.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.customContextMenuRequested.connect(self._open_context_menu)
+
+        self.vbox = QVBoxLayout(self)
+        self.vbox.setContentsMargins(6, 30, 4, 30)
+        self.vbox.setSpacing(3)
+        self.vbox.setAlignment(Qt.AlignCenter)
+
+        # 按需浮现的重唤建议微标
+        self.recallBtn = QPushButton("", self)
+        self.recallBtn.setObjectName("recallPill")
+        self.recallBtn.setFixedSize(30, 17)
+        self.recallBtn.setCursor(Qt.PointingHandCursor)
+        self.recallBtn.setFocusPolicy(Qt.NoFocus)
+        self.recallBtn.clicked.connect(owner._recall_lyrics)
+        self.recallBtn.hide()
+        self.vbox.addWidget(self.recallBtn, 0, Qt.AlignHCenter)
+
+        self.chatBtn = _AppleIconBtn("chat", "伴聊", self)
+        self.chatBtn.clicked.connect(owner._toggle_chat_companion_from_rail)
+        self.vbox.addWidget(self.chatBtn, 0, Qt.AlignHCenter)
+
+        self.syncBtn = _AppleIconBtn("sync", "同步", self)
+        self.syncBtn.clicked.connect(owner._toggle_sync_from_rail)
+        self.vbox.addWidget(self.syncBtn, 0, Qt.AlignHCenter)
+
+        self.sep = QFrame(self)
+        self.sep.setFixedSize(18, 1)
+        self.vbox.addWidget(self.sep, 0, Qt.AlignHCenter)
+
+        self.settingsBtn = _AppleIconBtn("settings", "设置", self)
+        self.settingsBtn.clicked.connect(owner.open_settings)
+        self.vbox.addWidget(self.settingsBtn, 0, Qt.AlignHCenter)
+
+        self.foldMini = _MiniVectorBtn("fold_right", self)
+        self.foldMini.setToolTip("折叠成纤细水滴拉耳（悬停展开）")
+        self.foldMini.clicked.connect(lambda: self.set_collapsed(True))
+        self.vbox.addWidget(self.foldMini, 0, Qt.AlignHCenter)
+
+        self._apply_style()
+        self._sync_size()
+
+    def _ear_paths(self, w: float, h: float) -> tuple[QPainterPath, QPainterPath]:
+        """苹果级 G2 平滑单段 S 曲线流线侧耳（返回封闭填充路径与仅画外弧的开放描边路径）。
+
+        关键细节：
+        - 描边起止点在本地 x=2.0（右贴）/ w-2.0（左贴），严格重合全局微信边框中心线；
+        - 内部填充向外多延 2px 至 x=0.0，温柔盖住微信原生 1px 灰色 DWM 边线，视觉上彻底长在一起；
+        - 单段三次贝塞尔 S 曲线在起止点均保持 0° 纯竖直切线，自然顺滑地从边框「流」出，无生硬折角。
+        """
+        stroke = QPainterPath()
+        if self._side == "inner_right":
+            stroke.addRoundedRect(QRectF(1.0, 1.0, w - 2.0, h - 2.0), 12.0, 12.0)
+            return stroke, stroke
+
+        if self._collapsed:
+            run = 22.0
+            if self._side == "right":
+                x_in, x_out = 2.0, w - 1.5
+                stroke.moveTo(x_in, 0.5)
+                stroke.cubicTo(x_in, run * 0.68, x_out, run * 0.34, x_out, run)
+                stroke.lineTo(x_out, h - run)
+                stroke.cubicTo(x_out, h - run * 0.34, x_in, h - run * 0.68, x_in, h - 0.5)
+                fill = QPainterPath(stroke)
+                fill.lineTo(0.0, h - 0.5)
+                fill.lineTo(0.0, 0.5)
+                fill.closeSubpath()
+            else:
+                x_in, x_out = w - 2.0, 1.5
+                stroke.moveTo(x_in, 0.5)
+                stroke.cubicTo(x_in, run * 0.68, x_out, run * 0.34, x_out, run)
+                stroke.lineTo(x_out, h - run)
+                stroke.cubicTo(x_out, h - run * 0.34, x_in, h - run * 0.68, x_in, h - 0.5)
+                fill = QPainterPath(stroke)
+                fill.lineTo(w, h - 0.5)
+                fill.lineTo(w, 0.5)
+                fill.closeSubpath()
+            return fill, stroke
+
+        # 展开态：单段长弧 S 曲线（run=38px），切线 0° 垂直汇入微信边框，Apple 流体质感
+        run = 38.0
+        if self._side == "right":
+            x_in, x_out = 2.0, w - 1.5
+            stroke.moveTo(x_in, 0.5)
+            stroke.cubicTo(x_in, run * 0.66, x_out, run * 0.30, x_out, run)
+            stroke.lineTo(x_out, h - run)
+            stroke.cubicTo(x_out, h - run * 0.30, x_in, h - run * 0.66, x_in, h - 0.5)
+            fill = QPainterPath(stroke)
+            fill.lineTo(0.0, h - 0.5)
+            fill.lineTo(0.0, 0.5)
+            fill.closeSubpath()
+        else:
+            x_in, x_out = w - 2.0, 1.5
+            stroke.moveTo(x_in, 0.5)
+            stroke.cubicTo(x_in, run * 0.66, x_out, run * 0.30, x_out, run)
+            stroke.lineTo(x_out, h - run)
+            stroke.cubicTo(x_out, h - run * 0.30, x_in, h - run * 0.66, x_in, h - 0.5)
+            fill = QPainterPath(stroke)
+            fill.lineTo(w, h - 0.5)
+            fill.lineTo(w, 0.5)
+            fill.closeSubpath()
+        return fill, stroke
+
+    def set_gradient_span(self, span: tuple[float, float, float, float] | None):
+        if self._grad_span != span:
+            self._grad_span = span
+            self.update()
+
+    def set_glow_enabled(self, on: bool):
+        on = bool(on)
+        if self._glow_enabled != on:
+            self._glow_enabled = on
+            self.update()
+
+    def paintEvent(self, event):
+        pal = _THEMES[self._theme]
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        w, h = float(self.width()), float(self.height())
+        fill_path, stroke_path = self._ear_paths(w, h)
+
+        # 1. 先填充内部底色（不带描边）
+        p.setPen(Qt.NoPen)
+        p.setBrush(pal["ear_fill"])
+        p.drawPath(fill_path)
+
+        # 2. 外缘轮廓：开启微光细框时画无缝 1.5px 蓝紫渐变；关闭线框时连挂耳框一并撤掉，仅留 0.8px 极淡发丝隐边（融入原生窗口边缘）
+        p.setBrush(Qt.NoBrush)
+        if not self._glow_enabled:
+            hair = QColor(255, 255, 255, 24) if self._theme == "dark" else QColor(0, 0, 0, 20)
+            p.setPen(QPen(hair, 0.8, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+            p.drawPath(stroke_path)
+        elif self._paused:
+            border_pen = QPen(QColor(pal["gray_dot"]), 1.2, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
+            p.setPen(border_pen)
+            p.drawPath(stroke_path)
+        else:
+            gx0, gy0, gx1, gy1 = self._grad_span or (0.0, 0.0, w, h)
+            border_pen = QPen(QBrush(_bp_gradient(gx0, gy0, gx1, gy1)), 1.5,
+                              Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
+            p.setPen(border_pen)
+            p.drawPath(stroke_path)
+
+        # 折叠态绘制样式 3 精致纤细小箭头
+        if self._collapsed:
+            arrow_color = pal["muted"] if (self._paused or not self._glow_enabled) else pal["active_fg"]
+            arrow_pen = QPen(QColor(arrow_color), 1.35, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
+            p.setPen(arrow_pen)
+            cx = w * 0.52 if self._side == "right" else w * 0.48
+            cy = h / 2.0
+            if self._side == "right":
+                # 指向右外侧表示「点/悬停拉出」
+                p.drawLine(QPointF(cx - 1.8, cy - 4.0), QPointF(cx + 2.2, cy))
+                p.drawLine(QPointF(cx + 2.2, cy), QPointF(cx - 1.8, cy + 4.0))
+            else:
+                p.drawLine(QPointF(cx + 1.8, cy - 4.0), QPointF(cx - 2.2, cy))
+                p.drawLine(QPointF(cx - 2.2, cy), QPointF(cx + 1.8, cy + 4.0))
+
+    def _sync_size(self):
+        if self._collapsed:
+            self.setFixedSize(16, 76)
+        else:
+            if self._side == "left":
+                self.vbox.setContentsMargins(4, 30, 6, 30)
+            elif self._side == "inner_right":
+                self.vbox.setContentsMargins(5, 10, 5, 10)
+            else:
+                self.vbox.setContentsMargins(6, 30, 4, 30)
+            base_h = 166 if self._side == "inner_right" else 206
+            h = base_h + (20 if self.recallBtn.isVisible() else 0)
+            self.setFixedSize(44, h)
+        self.update()
+
+    def set_collapsed(self, collapsed: bool):
+        if self._collapsed == collapsed:
+            return
+        self._collapsed = collapsed
+        for w in (self.chatBtn, self.syncBtn, self.sep, self.settingsBtn, self.foldMini):
+            w.setVisible(not collapsed)
+        if collapsed:
+            self.recallBtn.hide()
+        else:
+            self.owner._refresh_recall_pill()
+        self._sync_size()
+        self._update_opacity()
+        self.owner._reposition_windows(force=True)
+
+    def set_side(self, side: str):
+        if self._side != side:
+            self._side = side
+            self.foldMini.set_kind("fold_left" if side == "left" else "fold_right")
+            self._sync_size()
+            self._update_opacity()
+
+    def set_theme(self, mode: str):
+        self._theme = mode
+        self.foldMini.set_theme(mode)
+        for b in (self.chatBtn, self.syncBtn, self.settingsBtn):
+            b.set_theme(mode)
+        self._apply_style()
+        self.update()
+
+    def set_paused(self, paused: bool):
+        self._paused = paused
+        self._update_opacity()
+        self.update()
+
+    def _update_opacity(self):
+        if self._collapsed:
+            self.setWindowOpacity(0.92 if not self._paused else 0.72)
+        elif self._side == "inner_right" and not self._hovered:
+            self.setWindowOpacity(0.65 if not self._paused else 0.48)
+        elif self._paused:
+            self.setWindowOpacity(0.80)
+        else:
+            self.setWindowOpacity(0.99)
+
+    def _apply_style(self):
+        pal = _THEMES[self._theme]
+        sep_rgba = "rgba(255,255,255,22)" if self._theme == "dark" else "rgba(15,23,42,18)"
+        self.sep.setStyleSheet(f"QFrame {{ background: {sep_rgba}; border: none; }}")
+        self.recallBtn.setStyleSheet(
+            f"QPushButton#recallPill {{ background: {pal['mibo_bg']}; color: {pal['active_fg']}; "
+            f"border: none; border-radius: 9px; font-size: 9.5px; font-weight: 500; }}"
+            f"QPushButton#recallPill:hover {{ background: {_INDIGO}; color: #ffffff; }}"
+        )
+
+    def enterEvent(self, event):
+        self._hovered = True
+        if self._collapsed:
+            self.set_collapsed(False)
+        self._update_opacity()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self._hovered = False
+        self._update_opacity()
+        super().leaveEvent(event)
 
     def mousePressEvent(self, event):
         if event.button() == Qt.LeftButton:
-            self._drag = event.globalPosition().toPoint() - self.window().pos()
+            self._drag_pos = event.globalPosition().toPoint() - self.pos()
         super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event):
-        if self._drag is not None and event.buttons() & Qt.LeftButton:
-            self.window().move(event.globalPosition().toPoint() - self._drag)
+        if self._drag_pos is not None and event.buttons() & Qt.LeftButton:
+            target = event.globalPosition().toPoint() - self._drag_pos
+            self.move(target)
+            if self.owner._host_rect_logical is not None and self._side == "inner_right":
+                self._manual_offset = target - QPoint(self.owner._host_rect_logical.left,
+                                                      self.owner._host_rect_logical.top)
         super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event):
-        self._drag = None
+        self._drag_pos = None
         super().mouseReleaseEvent(event)
 
+    def _open_context_menu(self, pos):
+        menu = QMenu(self)
+        chat = self.owner.current_chat()
+        header = QAction(f"当前会话：{chat or '尚未识别'}", menu)
+        header.setEnabled(False)
+        menu.addAction(header)
+        menu.addSeparator()
 
-class _MainWindow(QWidget):
-    """窗口大小变了就叫 Overlay 重新排布；断点没跨过时 _relayout 自己不做事，这里不用防抖。"""
-    def __init__(self, relayout):
+        if chat:
+            reply_act = QAction("此会话启用伴聊（自动记住）", menu)
+            reply_act.setCheckable(True)
+            reply_act.setChecked(not settings.is_chat_reply_muted(chat))
+            reply_act.triggered.connect(lambda checked: self.owner._set_chat_reply_enabled(chat, checked))
+            menu.addAction(reply_act)
+
+            sync_act = QAction("同步此会话给 MIBO", menu)
+            sync_act.setCheckable(True)
+            sync_act.setChecked(settings.is_chat_synced(chat))
+            sync_act.triggered.connect(lambda checked: self.owner._set_chat_synced(chat, checked))
+            menu.addAction(sync_act)
+
+            senders, cur_target = self.owner.targets.get(chat, ([], None))
+            if senders and settings.reply_target():
+                sub = menu.addMenu("群聊回复对象")
+                for s in senders:
+                    a = QAction(s, sub)
+                    a.setCheckable(True)
+                    a.setChecked(s == cur_target)
+                    a.triggered.connect(lambda _=False, name=s: self.owner._pick_target(chat, name))
+                    sub.addAction(a)
+            menu.addSeparator()
+
+        cap_act = QAction("暂停全局采集（含伴聊与同步）" if self.owner._capture_on else "恢复全局采集", menu)
+        cap_act.triggered.connect(self.owner._toggle_capture_from_rail)
+        menu.addAction(cap_act)
+
+        if self.owner.cands and self.owner._should_show_lyrics():
+            toggle_lrc = QAction("隐藏建议条" if self.owner.lyrics.isVisible() else "重唤上次建议", menu)
+            toggle_lrc.triggered.connect(self.owner._toggle_lyrics_visibility)
+            menu.addAction(toggle_lrc)
+
+        open_dir = QAction("打开 MIBO 收集目录", menu)
+        open_dir.triggered.connect(self.owner._open_collected_dir)
+        menu.addAction(open_dir)
+
+        theme_act = QAction("切换为深色磨砂" if self._theme == "light" else "切换为浅色清爽", menu)
+        theme_act.triggered.connect(self.owner.toggle_theme)
+        menu.addAction(theme_act)
+
+        cfg_act = QAction("打开设置", menu)
+        cfg_act.triggered.connect(self.owner.open_settings)
+        menu.addAction(cfg_act)
+
+        menu.addSeparator()
+        quit_act = QAction("退出 Jev 伴聊", menu)
+        quit_act.triggered.connect(self.owner.quit_app)
+        menu.addAction(quit_act)
+        menu.exec(self.mapToGlobal(pos))
+
+
+class _CopyIconBtn(QPushButton):
+    """极简苹果风 1.15px 复制图标按钮（不占文字宽度）。"""
+
+    def __init__(self, theme: str, parent=None):
+        super().__init__(parent)
+        self._theme = theme
+        self._hovered = False
+        self.setFixedSize(22, 22)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setFocusPolicy(Qt.NoFocus)
+        self.setToolTip("复制这条回复")
+
+    def set_theme(self, mode: str):
+        self._theme = mode
+        self.update()
+
+    def enterEvent(self, event):
+        self._hovered = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self._hovered = False
+        self.update()
+        super().leaveEvent(event)
+
+    def paintEvent(self, event):
+        pal = _THEMES[self._theme]
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        if self._hovered:
+            p.setPen(Qt.NoPen)
+            p.setBrush(pal["hover_pill"])
+            p.drawRoundedRect(QRectF(self.rect()).adjusted(1, 1, -1, -1), 6, 6)
+        color = QColor(pal["text_strong"] if self._hovered else pal["muted"])
+        p.setPen(QPen(color, 1.15, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        p.setBrush(Qt.NoBrush)
+        # 精致重叠双矩形复制图标（适配 22×22）
+        p.drawRoundedRect(QRectF(9.0, 8.2, 7.2, 8.4), 1.6, 1.6)
+        path = QPainterPath()
+        path.moveTo(9.0, 14.2)
+        path.lineTo(7.4, 14.2)
+        path.quadTo(6.2, 14.2, 6.2, 13.0)
+        path.lineTo(6.2, 7.0)
+        path.quadTo(6.2, 5.8, 7.4, 5.8)
+        path.lineTo(12.2, 5.8)
+        path.quadTo(13.4, 5.8, 13.4, 6.9)
+        path.lineTo(13.4, 8.2)
+        p.drawPath(path)
+
+
+class _CandRow(QFrame):
+    """苹果 Popover 风格候选条目：紧凑横向排布（微标 | 正文自动换行 | 复制图标），推荐条柔光高亮。"""
+
+    def __init__(self, text: str, tag: str, recommended: bool, on_fill, on_copy, theme: str, parent=None):
+        super().__init__(parent)
+        self._on_fill = on_fill
+        self.setObjectName("candRowPrimary" if recommended else "candRow")
+        self.setCursor(Qt.PointingHandCursor)
+
+        row = QHBoxLayout(self)
+        row.setContentsMargins(9, 4, 6, 4)
+        row.setSpacing(7)
+
+        tag_lbl = QLabel(tag, self)
+        tag_lbl.setObjectName("candTagPrimary" if recommended else "candTag")
+        tag_lbl.setFixedHeight(18)
+        row.addWidget(tag_lbl, 0, Qt.AlignVCenter)
+
+        msg_lbl = QLabel(text, self)
+        msg_lbl.setObjectName("candTextPrimary" if recommended else "candText")
+        msg_lbl.setWordWrap(True)
+        msg_lbl.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+        row.addWidget(msg_lbl, 1, Qt.AlignVCenter)
+
+        copy_btn = _CopyIconBtn(theme, self)
+        copy_btn.clicked.connect(on_copy)
+        row.addWidget(copy_btn, 0, Qt.AlignTop)
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self._on_fill()
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+
+class _LyricsBar(QWidget):
+    """方案 D（苹果风精修版）：
+    - 收起态：精巧自适应胶囊（支持 1~2 行完整显示，绝不 9 个字就截断，绝不留大块空白）；
+    - 展开态：统一苹果 Popover 卡片（推荐置顶高亮 + 3 条全部完整换行 + 无嵌套灰框 + 极简顶栏）；
+    - 严格绝不遮挡微信输入框，支持待发保护软刷新。
+    """
+
+    def __init__(self, owner: "Overlay"):
         super().__init__()
-        self._relayout = relayout
+        self.owner = owner
+        self._theme = owner._theme
+        self._expanded = False
+        self._pinned = False
+        self._glow_enabled = settings.glow_border()
+        self._loading = False
+        self._pending_refresh = False
+        self._order: list[int] = []
+        self._best_index = 0
+        self._scores: list[float | None] = []
+        self._summary_line = ""
+        self._header_hint = "3 条建议 · 点击填入"
+        self._badge_text = "★ 推荐"
+        self._badge_level = "normal"
+        self._toast_text = ""
+        self._expand_dir = "down"
+
+        self.setWindowTitle("Jev 建议条")
+        self.setWindowFlags(Qt.Tool | Qt.FramelessWindowHint)
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WA_ShowWithoutActivating, True)
+
+        self._hover_open_timer = QTimer(self)
+        self._hover_open_timer.setSingleShot(True)
+        self._hover_open_timer.setInterval(180)
+        self._hover_open_timer.timeout.connect(self._try_hover_expand)
+
+        self._hover_close_timer = QTimer(self)
+        self._hover_close_timer.setSingleShot(True)
+        self._hover_close_timer.setInterval(280)
+        self._hover_close_timer.timeout.connect(self._auto_collapse)
+
+        self._toast_timer = QTimer(self)
+        self._toast_timer.setSingleShot(True)
+        self._toast_timer.timeout.connect(self._clear_toast)
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+
+        self.card = QFrame(self)
+        self.card.setObjectName("lyricsCard")
+        outer.addWidget(self.card)
+
+        self.root = QVBoxLayout(self.card)
+        self.root.setContentsMargins(0, 0, 0, 0)
+        self.root.setSpacing(0)
+
+        # ---- 1. 收起态单/双行胶囊 ----
+        self.compactBar = QWidget(self.card)
+        cl = QHBoxLayout(self.compactBar)
+        cl.setContentsMargins(11, 8, 9, 8)
+        cl.setSpacing(8)
+
+        self.badge = QLabel("★ 推荐", self.compactBar)
+        self.badge.setObjectName("moodBadge")
+        self.badge.setFixedHeight(24)
+        cl.addWidget(self.badge, 0, Qt.AlignVCenter)
+
+        self.primaryLabel = QLabel("", self.compactBar)
+        self.primaryLabel.setObjectName("primaryLineText")
+        self.primaryLabel.setWordWrap(True)
+        self.primaryLabel.setCursor(Qt.PointingHandCursor)
+        self.primaryLabel.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+        self.primaryLabel.mousePressEvent = self._on_primary_click  # type: ignore[method-assign]
+        cl.addWidget(self.primaryLabel, 1, Qt.AlignVCenter)
+
+        self.refreshBtn = QPushButton("↻ 刷新", self.compactBar)
+        self.refreshBtn.setObjectName("refreshPill")
+        self.refreshBtn.setFixedHeight(24)
+        self.refreshBtn.setCursor(Qt.PointingHandCursor)
+        self.refreshBtn.setFocusPolicy(Qt.NoFocus)
+        self.refreshBtn.setToolTip("群里有新消息，点击按最新语境刷新建议")
+        self.refreshBtn.clicked.connect(owner._trigger_manual_refresh)
+        self.refreshBtn.hide()
+        cl.addWidget(self.refreshBtn, 0, Qt.AlignVCenter)
+
+        self.expandBtn = QPushButton("3条 ▾", self.compactBar)
+        self.expandBtn.setObjectName("expandPill")
+        self.expandBtn.setFixedHeight(24)
+        self.expandBtn.setCursor(Qt.PointingHandCursor)
+        self.expandBtn.setFocusPolicy(Qt.NoFocus)
+        self.expandBtn.clicked.connect(self._toggle_pin_expand)
+        cl.addWidget(self.expandBtn, 0, Qt.AlignVCenter)
+
+        self.closeBtn = QPushButton("×", self.compactBar)
+        self.closeBtn.setObjectName("closeMini")
+        self.closeBtn.setFixedSize(24, 24)
+        self.closeBtn.setCursor(Qt.PointingHandCursor)
+        self.closeBtn.setFocusPolicy(Qt.NoFocus)
+        self.closeBtn.setToolTip("临时隐藏建议条")
+        self.closeBtn.clicked.connect(self._dismiss)
+        cl.addWidget(self.closeBtn, 0, Qt.AlignVCenter)
+
+        # ---- 2. 展开态苹果 Popover 卡片（紧凑三行横排，仅 ~126px 高，正常窗位稳稳落底边）----
+        self.expandedPanel = QWidget(self.card)
+        el = QVBoxLayout(self.expandedPanel)
+        el.setContentsMargins(10, 6, 10, 6)
+        el.setSpacing(3)
+
+        exp_head = QHBoxLayout()
+        exp_head.setContentsMargins(2, 0, 0, 0)
+        exp_head.setSpacing(5)
+        self.headerLabel = QLabel("3 条建议 · 点击填入", self.expandedPanel)
+        self.headerLabel.setObjectName("popoverHeader")
+        exp_head.addWidget(self.headerLabel, 1)
+
+        self.expRefreshBtn = QPushButton("↻ 刷新", self.expandedPanel)
+        self.expRefreshBtn.setObjectName("refreshPill")
+        self.expRefreshBtn.setFixedHeight(20)
+        self.expRefreshBtn.setCursor(Qt.PointingHandCursor)
+        self.expRefreshBtn.setFocusPolicy(Qt.NoFocus)
+        self.expRefreshBtn.clicked.connect(owner._trigger_manual_refresh)
+        self.expRefreshBtn.hide()
+        exp_head.addWidget(self.expRefreshBtn)
+
+        self.collapseBtn = QPushButton("收起", self.expandedPanel)
+        self.collapseBtn.setObjectName("expandPill")
+        self.collapseBtn.setFixedHeight(20)
+        self.collapseBtn.setCursor(Qt.PointingHandCursor)
+        self.collapseBtn.setFocusPolicy(Qt.NoFocus)
+        self.collapseBtn.clicked.connect(self._toggle_pin_expand)
+        exp_head.addWidget(self.collapseBtn)
+
+        exp_close = QPushButton("×", self.expandedPanel)
+        exp_close.setObjectName("closeMini")
+        exp_close.setFixedSize(20, 20)
+        exp_close.setCursor(Qt.PointingHandCursor)
+        exp_close.setFocusPolicy(Qt.NoFocus)
+        exp_close.clicked.connect(self._dismiss)
+        exp_head.addWidget(exp_close)
+        el.addLayout(exp_head)
+
+        self.rowsWrap = QVBoxLayout()
+        self.rowsWrap.setContentsMargins(0, 0, 0, 0)
+        self.rowsWrap.setSpacing(2)
+        el.addLayout(self.rowsWrap)
+        self.expandedPanel.hide()
+
+        self.extraBox = self.expandedPanel  # 兼容单测断言
+        self.root.addWidget(self.compactBar)
+        self.root.addWidget(self.expandedPanel)
+        self._apply_style()
+
+    def _on_primary_click(self, event):
+        if event.button() == Qt.LeftButton:
+            self._fill_primary()
+
+    def set_theme(self, mode: str):
+        self._theme = mode
+        if self.owner.cands and self._order:
+            self._rebuild_rows()
+        self._apply_style()
+
+    def set_glow_enabled(self, on: bool):
+        on = bool(on)
+        if self._glow_enabled != on:
+            self._glow_enabled = on
+            self._apply_style()
+
+    def set_expand_dir(self, direction: str):
+        if direction != self._expand_dir:
+            self._expand_dir = direction
+            self._update_expand_label()
+
+    def collapsed_height(self, for_width: int | None = None) -> int:
+        w = max(280, int(for_width or self.width()))
+        self.compactBar.setFixedWidth(w)
+        if self.compactBar.layout():
+            self.compactBar.layout().activate()
+        h = self.compactBar.heightForWidth(w)
+        if h <= 0:
+            h = self.compactBar.sizeHint().height()
+        return max(44, min(72, h if h > 10 else 44))
+
+    def expanded_height(self, for_width: int | None = None) -> int:
+        if self._loading or not self.owner.cands:
+            return self.collapsed_height(for_width)
+        w = max(280, int(for_width or self.width()))
+        self.expandedPanel.setFixedWidth(w)
+        if self.expandedPanel.layout():
+            self.expandedPanel.layout().activate()
+        h = self.expandedPanel.heightForWidth(w)
+        if h <= 0:
+            h = self.expandedPanel.sizeHint().height()
+        if h > 40:
+            return max(112, min(240, h))
+        return max(118, 30 + len(self._order) * 30)
+
+    def _apply_style(self):
+        pal = _THEMES[self._theme]
+        badge_bg, badge_fg = pal["accent_bg"], pal["accent_text"]
+        if self._badge_level == "warn":
+            badge_bg, badge_fg = pal["warn_bg"], pal["warn"]
+        elif self._badge_level == "danger":
+            badge_bg, badge_fg = pal["danger_bg"], pal["danger"]
+        elif self._badge_level == "busy":
+            badge_bg, badge_fg = pal["mibo_bg"], pal["mibo"]
+
+        radius = 16 if self._expanded else 22
+        card_border = pal["border"] if self._glow_enabled else pal["border_subtle"]
+        primary_row_bg = "rgba(59, 130, 246, 20)" if self._theme == "light" else "rgba(99, 102, 241, 38)"
+        primary_row_hover = "rgba(59, 130, 246, 32)" if self._theme == "light" else "rgba(99, 102, 241, 56)"
+        self.card.setStyleSheet(
+            f"QFrame#lyricsCard {{ background: {pal['pill_bg']}; border: 1px solid {card_border}; border-radius: {radius}px; }}"
+            f"QLabel#moodBadge {{ background: {badge_bg}; color: {badge_fg}; border-radius: 11px; "
+            f"padding: 0 9px; font-size: 11px; font-weight: 500; }}"
+            f"QLabel#primaryLineText {{ color: {pal['text_strong']}; font-size: 13px; font-weight: 400; background: transparent; }}"
+            f"QLabel#popoverHeader {{ color: {pal['muted']}; font-size: 11px; font-weight: 500; background: transparent; }}"
+            f"QPushButton#refreshPill {{ background: {pal['mibo_bg']}; color: {pal['active_fg']}; "
+            f"border: none; border-radius: 9px; padding: 0 9px; font-size: 11px; font-weight: 500; }}"
+            f"QPushButton#refreshPill:hover {{ background: {_INDIGO}; color: #ffffff; }}"
+            f"QPushButton#expandPill {{ background: {pal['hover_css']}; color: {pal['muted']}; "
+            f"border: none; border-radius: 9px; padding: 0 9px; font-size: 11px; }}"
+            f"QPushButton#expandPill:hover {{ color: {pal['text_strong']}; }}"
+            f"QPushButton#closeMini {{ background: transparent; color: {pal['muted']}; border: none; "
+            f"border-radius: 9px; font-size: 15px; padding-bottom: 1px; }}"
+            f"QPushButton#closeMini:hover {{ background: {pal['hover_css']}; color: {pal['text_strong']}; }}"
+            f"QFrame#candRowPrimary {{ background: {primary_row_bg}; border: none; border-radius: 10px; }}"
+            f"QFrame#candRowPrimary:hover {{ background: {primary_row_hover}; }}"
+            f"QFrame#candRow {{ background: transparent; border: none; border-radius: 10px; }}"
+            f"QFrame#candRow:hover {{ background: {pal['hover_css']}; }}"
+            f"QLabel#candTagPrimary {{ color: {pal['active_fg']}; font-size: 10.5px; font-weight: 600; background: transparent; }}"
+            f"QLabel#candTag {{ color: {pal['muted']}; font-size: 10.5px; font-weight: 500; background: transparent; }}"
+            f"QLabel#candTextPrimary {{ color: {pal['text_strong']}; font-size: 13.5px; font-weight: 400; background: transparent; }}"
+            f"QLabel#candText {{ color: {pal['text']}; font-size: 13px; font-weight: 400; background: transparent; }}"
+        )
+
+    def _clear_rows(self):
+        while self.rowsWrap.count():
+            item = self.rowsWrap.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.deleteLater()
+
+    def _sync_exact_height(self):
+        """强制将外层窗口高度精准贴合当前可见面板，彻底根除大块空白矩形！"""
+        self.root.activate()
+        target_h = self.expanded_height() if self._expanded else self.collapsed_height()
+        self.setFixedHeight(target_h)
+        self.owner._reposition_windows(force=True)
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        self._relayout(event.size().width(), event.size().height())
+        w = max(280, self.width())
+        self.compactBar.setFixedWidth(w)
+        self.expandedPanel.setFixedWidth(w)
 
+    def set_loading(self, text: str = "正在整理回复…"):
+        self._hover_open_timer.stop()
+        self._hover_close_timer.stop()
+        self._toast_timer.stop()
+        self._loading = True
+        self._pinned = False
+        self._expanded = False
+        self._pending_refresh = False
+        self._toast_text = ""
+        self._clear_rows()
+        self.expandedPanel.hide()
+        self.compactBar.show()
+        self.refreshBtn.hide()
+        self.expRefreshBtn.hide()
+        self._badge_level = "busy"
+        self.badge.setText("● 整理中")
+        self.primaryLabel.setText(text)
+        self.expandBtn.hide()
+        self._apply_style()
+        self._sync_exact_height()
 
-class _ReplyCard(_Surface):
-    def __init__(self, owner, index, recommended=False, number=1, score=None):
-        super().__init__(accent=recommended)
-        box = QVBoxLayout(self)
-        self.box = box
-        box.setSpacing(10)
-        top = QHBoxLayout()
-        title = lambda: T("推荐回复") if recommended else f"{T('备选')} {number}"
-        top.addWidget(_tlabel(lambda: title() + (f" · {round(score * 100)}%" if score is not None else ""),
-                             12, _GREEN if recommended else _MUTED, True))
-        self.copyButton = _tool(FIF.COPY, "复制这条回复", lambda: owner._copy(index), self)
-        self.copyButton.setFixedSize(24, 24)
-        top.addWidget(self.copyButton)
-        box.addLayout(top)
-        self.text = _label(owner.cands[index], 15)
-        self.text.setTextInteractionFlags(Qt.TextSelectableByMouse)
-        box.addWidget(self.text)
-        bottom = QHBoxLayout()
-        bottom.addStretch(1)
-        self.fillButton = bind((PrimaryPushButton if recommended else PushButton)("", self), "填入")
-        bind(self.fillButton, lambda: T("填入 {reply}").format(reply=title()), "setAccessibleName")
-        self.fillButton.clicked.connect(lambda: owner._fill(index))
-        bottom.addWidget(self.fillButton)
-        box.addLayout(bottom)
-        self.set_compact(owner._compact)
+    def set_pending_refresh(self, pending: bool):
+        self._pending_refresh = bool(pending) and not self._loading and bool(self.owner.cands)
+        self.refreshBtn.setVisible(self._pending_refresh)
+        self.expRefreshBtn.setVisible(self._pending_refresh)
+        if self.isVisible():
+            self._sync_exact_height()
 
-    def set_available(self, enabled):
-        self.fillButton.setEnabled(enabled)
-        self.copyButton.setEnabled(enabled)
+    def show_toast(self, text: str, level: str = "normal", duration_ms: int = 1500, hide_after: bool = True):
+        self._hover_open_timer.stop()
+        self._loading = False
+        self._toast_text = text
+        self._expanded = False
+        self._pinned = False
+        self.expandedPanel.hide()
+        self.compactBar.show()
+        self._badge_level = level
+        self.badge.setText("✓ 已填入" if level == "normal" else ("!" if level == "danger" else "● 提示"))
+        self.primaryLabel.setText(text)
+        self.expandBtn.hide()
+        self.refreshBtn.hide()
+        self.expRefreshBtn.hide()
+        self._apply_style()
+        self._sync_exact_height()
+        self._toast_timer.stop()
+        if duration_ms > 0:
+            self._hide_after_toast = hide_after
+            self._toast_timer.start(duration_ms)
 
-    def set_compact(self, compact):
-        self.box.setContentsMargins(12, 8, 12, 8) if compact else self.box.setContentsMargins(16, 12, 16, 12)
-        self.fillButton.setMinimumWidth(80 if compact else 100)
+    def _clear_toast(self):
+        self._toast_text = ""
+        if getattr(self, "_hide_after_toast", True):
+            self.hide()
+            self.owner._refresh_recall_pill()
+        elif self.owner.cands:
+            self.render_current()
+
+    def set_results(self, order: list[int], best_index: int, scores: list[float | None],
+                    summary_line: str, header_hint: str, badge_text: str, badge_level: str,
+                    preserve_expand: bool = False):
+        self._toast_timer.stop()
+        self._loading = False
+        self._toast_text = ""
+        self._order = list(order)
+        self._best_index = best_index
+        self._scores = list(scores)
+        self._summary_line = summary_line
+        self._header_hint = header_hint
+        self._badge_text = badge_text
+        self._badge_level = badge_level
+        if not preserve_expand:
+            self._pinned = False
+            self._expanded = False
+        self.refreshBtn.hide()
+        self.expRefreshBtn.hide()
+        self.render_current()
+
+    def render_current(self):
+        if self._loading or not self.owner.cands or not self._order:
+            self.hide()
+            return
+        top_idx = self._order[0]
+        top_text = self.owner.cands[top_idx]
+        self.badge.setText(self._badge_text)
+        self.badge.setToolTip(self._summary_line)
+        # 完整展示（自动优雅折成最多 2 行，超长 48 字才温和省略，绝不 9 字就截断！）
+        shown = top_text if len(top_text) <= 46 else top_text[:45] + "…"
+        self.primaryLabel.setText(shown)
+        self.primaryLabel.setToolTip(top_text)
+        self.headerLabel.setText(self._header_hint)
+        self.headerLabel.setToolTip(self._summary_line)
+        self.expandBtn.setVisible(len(self._order) > 1)
+        self._update_expand_label()
+        self._rebuild_rows()
+        self.compactBar.setVisible(not self._expanded)
+        self.expandedPanel.setVisible(self._expanded)
+        self._apply_style()
+        self._sync_exact_height()
+
+    def _rebuild_rows(self):
+        self._clear_rows()
+        # 展开态按自然顺序从上到下完整列出全部 3 条（第 1 条推荐置顶高亮！）
+        for pos, idx in enumerate(self._order, start=1):
+            sc = self._scores[idx] if idx < len(self._scores) else None
+            is_best = idx == self._best_index
+            if is_best:
+                tag = f"★ 推荐 · {round(sc * 100)}%" if sc is not None else "★ 推荐"
+            else:
+                tag = f"备选 {pos - 1} · {round(sc * 100)}%" if sc is not None else f"备选 {pos - 1}"
+            row = _CandRow(
+                self.owner.cands[idx], tag, is_best,
+                on_fill=lambda i=idx: self._fill_and_close(i),
+                on_copy=lambda i=idx: self.owner._copy(i),
+                theme=self._theme,
+                parent=self.expandedPanel,
+            )
+            self.rowsWrap.addWidget(row)
+
+    def _update_expand_label(self):
+        arrow = "▾" if self._expand_dir == "down" else "▴"
+        n = len(self._order)
+        self.expandBtn.setText(f"{n}条 {arrow}" if n > 1 else f"详情 {arrow}")
+
+    def _try_hover_expand(self):
+        if not self._loading and not self._toast_text and self.owner.cands and len(self._order) > 1:
+            self.set_expanded(True)
+
+    def set_expanded(self, expanded: bool):
+        if expanded and (self._loading or not self.owner.cands or not self._order):
+            expanded = False
+        if self._expanded == expanded:
+            return
+        self._expanded = expanded
+        self.compactBar.setVisible(not expanded)
+        self.expandedPanel.setVisible(expanded)
+        self._apply_style()
+        self._sync_exact_height()
+
+    def _toggle_pin_expand(self):
+        self._pinned = not self._expanded
+        self.set_expanded(not self._expanded)
+
+    def _auto_collapse(self):
+        if not self._pinned and not self.underMouse():
+            self.set_expanded(False)
+
+    def _fill_primary(self):
+        if self._order and not self._loading:
+            self._fill_and_close(self._order[0])
+
+    def _fill_and_close(self, index: int):
+        ok = self.owner._fill(index)
+        if ok:
+            self._pending_refresh = False
+            self.refreshBtn.hide()
+            self.expRefreshBtn.hide()
+            self.show_toast("已填入微信输入框 · 请确认后手动发送", level="normal", duration_ms=1400, hide_after=True)
+
+    def _dismiss(self):
+        self._pinned = False
+        self.set_expanded(False)
+        self.hide()
+        self.owner._user_dismissed_lyrics = True
+        self.owner._refresh_recall_pill()
+
+    def enterEvent(self, event):
+        self._hover_close_timer.stop()
+        if not self._loading and self.owner.cands and not self._expanded and not self._toast_text:
+            self._hover_open_timer.start()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self._hover_open_timer.stop()
+        if self._expanded and not self._pinned:
+            self._hover_close_timer.start()
+        super().leaveEvent(event)
+
+    def wheelEvent(self, event):
+        if not self._loading and self.owner.cands and len(self._order) > 1:
+            if not self._expanded:
+                self.set_expanded(True)
+            else:
+                step = 1 if event.angleDelta().y() < 0 else -1
+                self._order = self._order[step:] + self._order[:step]
+                self.render_current()
+            event.accept()
+            return
+        super().wheelEvent(event)
+
+    def keyPressEvent(self, event):
+        if event.key() == Qt.Key_Escape:
+            self._dismiss()
+            return
+        super().keyPressEvent(event)
 
 
 class Overlay:
+    """蓝紫流线侧耳 + 蓝紫细边框 + 方案 D 歌词条 + 横向设置窗 + 系统托盘常驻协调器。"""
+
     def __init__(self, on_fill, on_toggle_capture=None, on_target_change=None, result_of=None,
-                 on_toggle_debug=None, on_language_changed=None):
-        """result_of(会话名) → 那个会话上次的结果或 None；切着看别的会话时用它把旧结果放回来。
-        on_target_change(会话名, 人名) → 用户在群里挑了回复对象。
-        on_toggle_debug(开不开) → 开关调试视图那个独立窗口。"""
+                 on_toggle_debug=None, on_language_changed=None, on_toggle_sync=None,
+                 on_toggle_reply_mute=None, on_manual_refresh=None):
         self.app = QApplication.instance() or QApplication([])
-        setTheme(Theme.LIGHT)
-        setThemeColor(_GREEN, save=False)
+        # 后台静默运行核心：关闭设置页或隐藏挂件绝不退出进程！
+        self.app.setQuitOnLastWindowClosed(False)
+        self._theme_pref = settings.theme()  # "light" | "dark" | "auto"
+        self._host_theme = "light"
+        self._theme = self._resolve_theme()
+        setTheme(Theme.DARK if self._theme == "dark" else Theme.LIGHT)
+        setThemeColor(_INDIGO, save=False)
+
         self.on_fill = on_fill
         self.on_toggle_capture = on_toggle_capture
         self.on_target_change = on_target_change
         self.on_toggle_debug = on_toggle_debug
         self.on_language_changed = on_language_changed
+        self.on_toggle_sync = on_toggle_sync
+        self.on_toggle_reply_mute = on_toggle_reply_mute
+        self.on_manual_refresh = on_manual_refresh
         self.result_of = result_of
-        self.cands = []
-        self.cards = []
+
+        self.cands: list[str] = []
         self._busy = False
         self._current = False
-        self._compact = None  # 断点模式：None 保证 _relayout 第一次调用必定生效
-        self._pageLayouts = []
-        self._hintLabels = []
-        self.feeds = {}  # {会话名: [(who, name, text, timestamp)]}，换语言只重画说话人标签
-        self._feed_entries = []
-        self.counts = {}  # {会话名: 消息条数}
-        self.hers = {}  # {会话名: 对方最近一句}
-        self.targets = {}  # {会话名: ([发言人], 当前回复对象)}
-        self._chat = ""  # 微信当前开着的会话
-        self._shown = ""  # 界面上正在看的会话（浏览时和上面不一样）
-        self.win = _MainWindow(self._relayout)
-        self.win.setObjectName("assistantWindow")
-        self.win.setWindowTitle("JevChat-Windows")
-        self.win.setWindowFlags(Qt.Window | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint)
-        self.win.setStyleSheet(
-            "QWidget#assistantWindow { background: #f5f7f6; border: 1px solid #dce3de; border-radius: 14px; }"
-        )
-        self.win.setMinimumWidth(320)
-        self.win.setMaximumWidth(640)
-        outer = QVBoxLayout(self.win)
-        outer.setContentsMargins(1, 1, 1, 1)
-        outer.setSpacing(0)
-        header = _TitleBar(self.win)
-        title = QHBoxLayout(header)
-        title.setContentsMargins(18, 12, 10, 10)
-        title.setSpacing(8)
-        name = _label("Jev", 20, "#233c2f", True)
-        name.setFixedWidth(40)
-        name.setAttribute(Qt.WA_TransparentForMouseEvents)
-        title.addWidget(name)
-        self.subtitle = _label("JevChat-Windows", 12, _MUTED)
-        self.subtitle.setAttribute(Qt.WA_TransparentForMouseEvents)
-        title.addWidget(self.subtitle, 1)
-        self.captureSwitch = SwitchButton(header)
-        bind(self.captureSwitch, "采集中", "setOnText")
-        bind(self.captureSwitch, "已暂停", "setOffText")
-        bind(self.captureSwitch, "开启或暂停采集", "setToolTip")
-        bind(self.captureSwitch, "开启或暂停采集", "setAccessibleName")
-        self.captureSwitch.setChecked(True)
-        self.captureSwitch.checkedChanged.connect(self._capture_toggled)
-        title.addWidget(self.captureSwitch)
-        self.settingsButton = _tool(FIF.SETTING, "设置", self.open_settings, header)
-        title.addWidget(self.settingsButton)
-        title.addWidget(_tool(FIF.REMOVE, "最小化", self.win.showMinimized, header))
-        title.addWidget(_tool(FIF.CLOSE, "关闭助手", self.win.close, header))
-        outer.addWidget(header)
-        self.updateBar = QWidget(self.win)
-        update_row = QHBoxLayout(self.updateBar)
-        update_row.setContentsMargins(18, 4, 8, 4)
-        update_row.setSpacing(8)
-        self.updateLabel = _label("", 12, _GREEN, True)
-        update_row.addWidget(self.updateLabel, 1)
-        self.updateLink = bind(HyperlinkButton("", "", self.updateBar), "去下载")
-        self.updateLink.setFixedHeight(24)
-        update_row.addWidget(self.updateLink)
-        closeUpdate = TransparentToolButton(FIF.CLOSE, self.updateBar)
-        closeUpdate.setFixedSize(20, 20)
-        bind(closeUpdate, "关闭更新提示", "setToolTip")
-        bind(closeUpdate, "关闭更新提示", "setAccessibleName")
-        closeUpdate.clicked.connect(lambda: self.updateBar.hide())
-        update_row.addWidget(closeUpdate)
-        self.updateBar.setFixedHeight(32)
-        self.updateBar.hide()
-        outer.addWidget(self.updateBar)
-        self.pages = QStackedWidget(self.win)
-        outer.addWidget(self.pages, 1)
-        self._build_home()
-        self._build_settings()
-        footer = QHBoxLayout()
-        footer.setContentsMargins(20, 9, 8, 8)
-        footer.addWidget(_tlabel(lambda: f"{T('仅填入输入框 · 发送由你确认')} · v{VERSION}", 11, _MUTED), 1)
-        grip = QSizeGrip(self.win)
-        grip.setFixedSize(16, 16)
-        footer.addWidget(grip, 0, Qt.AlignBottom)
-        outer.addLayout(footer)
-        screen = self.app.primaryScreen().availableGeometry()
-        self.win.setMinimumHeight(min(360, screen.height() - 32))
-        self.win.resize(min(440, screen.width() - 32), min(820, screen.height() - 48))
-        self.win.move(screen.right() - self.win.width() - 20, screen.top() + 24)
-        self._relayout(self.win.width(), self.win.height())  # resizeEvent 补不到构造时这一次
-        self.set_status("等待新消息" if settings.has_key() else "需要配置模型",
-                        "idle" if settings.has_key() else "warning")
-        self.win.show()
+        self._capture_on = True
+        self._user_dismissed_lyrics = False
+        self._has_update = False
+        self._sample_count = 0
 
-    def _scroll_page(self):
-        scroll = ScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        scroll.setFrameShape(QFrame.NoFrame)
-        scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
-        scroll.viewport().setAutoFillBackground(False)
-        content = QWidget()
-        content.setObjectName("pageContent")
-        content.setStyleSheet("QWidget#pageContent { background: transparent; }")
-        layout = QVBoxLayout(content)
-        layout.setContentsMargins(20, 8, 20, 12)
-        layout.setSpacing(14)
-        scroll.setWidget(content)
-        self.pages.addWidget(scroll)
-        self._pageLayouts.append(layout)
-        return scroll, layout
+        self.feeds: dict[str, list] = {}
+        self.counts: dict[str, int] = {}
+        self.hers: dict[str, str] = {}
+        self.targets: dict[str, tuple[list[str], str | None]] = {}
+        self._chat = ""
+        self._shown = ""
 
-    def _relayout(self, w, h):
-        """宽度跨过断点才重新摆布局（省事）；高度每次都重算，反正只是设个定高。"""
-        compact = w < 400
-        if compact != self._compact:
-            self._compact = compact
-            self._apply_compact(compact)
-        self.feed.setFixedHeight(max(100, min(240, int(h * 0.25))))
+        self._host_hwnd: int | None = None
+        self._host_area: tuple | None = None
+        self._host_rect_logical: window_track.Rect | None = None
+        self._last_phys_rect: window_track.Rect | None = None
+        self._host_visible = True
 
-    def _apply_compact(self, compact):
-        """紧凑/常规两套间距和可见性；断点没变时不会被调用。"""
-        self.subtitle.setVisible(not compact)
-        bind(self.captureSwitch, lambda: "" if self._compact else T("采集中"), "setOnText")
-        bind(self.captureSwitch, lambda: "" if self._compact else T("已暂停"), "setOffText")
-        for label in self._hintLabels:
-            label.setVisible(not compact)
-        self.referenceNote.setVisible(bool(self.cands) and not compact)
-        self._sync_model_fields()
-        margins = (12, 8, 12, 12) if compact else (20, 8, 20, 12)
-        for layout in self._pageLayouts:
-            layout.setContentsMargins(*margins)
-        for card in self.cards:
-            card.set_compact(compact)
+        self.app_icon = _make_tray_icon()
+        self.glow = _GlowFrame()
+        self.rail = _DockedRail(self)
+        self.win = self.rail
+        self.lyrics = _LyricsBar(self)
+        self.settings_win = SettingsWindow(self)
+        self.settings_win.setWindowIcon(self.app_icon)
+        self.settings_win.apply_theme(self._theme, self._theme_pref)
+        self.settings_win.load()
 
-    def _build_home(self):
-        self.home, body = self._scroll_page()
-        heading = QHBoxLayout()
-        heading.addWidget(_tlabel("回复建议", 23, "#24382d", True), 1)
-        self.updated = _label("", 11, _MUTED)
-        self.updated.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
-        heading.addWidget(self.updated)
-        body.addLayout(heading)
-        chat_row = QHBoxLayout()
-        chat_row.setSpacing(8)
-        prefix = _tlabel("当前会话", 12, _MUTED)
-        prefix.setFixedWidth(56)
-        chat_row.addWidget(prefix)
-        self.chatBox = _FitCombo()
-        bind(self.chatBox, "尚未识别到会话", "setPlaceholderText")
-        bind(self.chatBox, "当前会话", "setAccessibleName")
-        bind(self.chatBox, "聊天窗口切到哪个会话这里就跟到哪个；也可以自己选一个，只看它的记录和建议", "setToolTip")
-        self.chatBox.currentIndexChanged.connect(self._on_chat_selected)
-        chat_row.addWidget(self.chatBox, 1)
-        self.chatFollow = _label("", 11, _MUTED)
-        self.chatFollow.setFixedWidth(52)
-        self.chatFollow.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
-        chat_row.addWidget(self.chatFollow)
-        body.addLayout(chat_row)
-        self.targetRow = QWidget()  # 只有开了「群聊指定回复对象」且这个会话是群聊才露出来
-        target_row = QHBoxLayout(self.targetRow)
-        target_row.setContentsMargins(0, 0, 0, 0)
-        target_row.setSpacing(8)
-        target_prefix = _tlabel("回复对象", 12, _MUTED)
-        target_prefix.setFixedWidth(56)
-        target_row.addWidget(target_prefix)
-        self.targetBox = _FitCombo()
-        bind(self.targetBox, "回复对象", "setAccessibleName")
-        bind(self.targetBox, "三条候选都按这个人来写；不选就跟着最近说话的那位", "setToolTip")
-        self.targetBox.currentIndexChanged.connect(self._on_target_selected)
-        target_row.addWidget(self.targetBox, 1)
-        self.atCheck = bind(CheckBox(""), "填入时带 @")
-        self.atCheck.setChecked(True)
-        bind(self.atCheck, "填入时在开头加「@名字 」。只是普通文字，不会变成真正的 @", "setToolTip")
-        target_row.addWidget(self.atCheck)
-        self.targetRow.hide()
-        body.addWidget(self.targetRow)
-        self.status = _label("", 12, _MUTED)
-        body.addWidget(self.status)
-        self.progress = IndeterminateProgressBar()
-        self.progress.setFixedHeight(3)
-        self.progress.hide()
-        body.addWidget(self.progress)
-        self.context = QWidget()
-        context_box = QVBoxLayout(self.context)
-        context_box.setContentsMargins(0, 0, 0, 0)
-        context_box.setSpacing(5)
-        context_box.addWidget(_tlabel("对方最近说", 11, _MUTED))
-        self.latest = _label("", 14, "#42574a")
-        self.latest.setTextInteractionFlags(Qt.TextSelectableByMouse)
-        context_box.addWidget(self.latest)
-        self.context.hide()
-        body.addWidget(self.context)
+        self._init_tray()
+        self._refresh_rail_buttons()
+        self._position_fallback()
+        self.rail.show()
 
-        self.insight = _Surface()
-        insight_box = QVBoxLayout(self.insight)
-        insight_box.setContentsMargins(14, 12, 14, 12)
-        insight_box.setSpacing(7)
-        row = QHBoxLayout()
-        self.insightTitle = _tlabel("对话参考", 12, _MUTED)
-        row.addWidget(self.insightTitle, 1)
-        self.tension = _label("", 11)
-        self.tension.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
-        row.addWidget(self.tension)
-        insight_box.addLayout(row)
-        self.summary = _label("", 14, "#304c3c", True)
-        insight_box.addWidget(self.summary)
-        self.intent = _label("", 12, _MUTED)
-        insight_box.addWidget(self.intent)
-        bind(self.insight, "根据当前聊天片段推测，可能理解有偏差。紧张度为 0–9 的参考评分。", "setToolTip")
-        self.insight.hide()
-        body.addWidget(self.insight)
+        self._track_timer = QTimer(self.rail)
+        self._track_timer.setInterval(70)
+        self._track_timer.timeout.connect(self._track_host)
+        self._track_timer.start()
 
-        self.empty = _Surface()
-        empty_box = QVBoxLayout(self.empty)
-        empty_box.setContentsMargins(24, 36, 24, 36)
-        empty_box.setSpacing(14)
-        symbol = _label("…", 30, _GREEN, True)
-        symbol.setAlignment(Qt.AlignCenter)
-        empty_box.addWidget(symbol)
-        self.emptyTitle = _tlabel("等待对方的新消息", 17, "#304c3c", True)
-        self.emptyTitle.setAlignment(Qt.AlignCenter)
-        empty_box.addWidget(self.emptyTitle)
-        self.emptyHint = _tlabel("保持聊天窗口打开。\n收到新消息后，回复建议会出现在这里。", 13, _MUTED)
-        self.emptyHint.setAlignment(Qt.AlignCenter)
-        empty_box.addWidget(self.emptyHint)
-        self.setupButton = bind(PrimaryPushButton(""), "前往设置")
-        self.setupButton.clicked.connect(self.open_settings)
-        self.setupButton.setVisible(not settings.has_key())
-        empty_box.addWidget(self.setupButton, 0, Qt.AlignHCenter)
-        if not settings.has_key():
-            bind(self.emptyTitle, "先设置，再开始", "setText")
-            bind(self.emptyHint, "配置模型和关系背景，\n让建议更贴近你们的对话。", "setText")
-        body.addWidget(self.empty)
-        self.replyBox = QVBoxLayout()
-        self.replyBox.setSpacing(10)
-        body.addLayout(self.replyBox)
-        self.referenceNote = _tlabel("AI 建议仅供参考，按你的语气调整后再发送。", 11, _MUTED)
-        self.referenceNote.hide()
-        body.addWidget(self.referenceNote)
-
-        self.historyButton = bind(PushButton(FIF.HISTORY, ""), "聊天记录")
-        self.historyButton.clicked.connect(self._toggle_history)
-        bind(self.historyButton, "展开或收起聊天记录", "setAccessibleName")
-        body.addWidget(self.historyButton)
-        self.feed = PlainTextEdit()
-        self.feed.setReadOnly(True)
-        bind(self.feed, "识别到的聊天内容会显示在这里", "setPlaceholderText")
-        self.feed.setMaximumBlockCount(_LOG_LINES)
-        self.feed.setFixedHeight(160)
-        self.feed.hide()
-        body.addWidget(self.feed)
-        self._history_title()
-        body.addStretch(1)
-
-    def _build_settings(self):
-        self.settingsPage, body = self._scroll_page()
-        heading = QHBoxLayout()
-        heading.addWidget(_tool(FIF.RETURN, "返回回复建议", self._back_home))
-        heading.addWidget(_tlabel("设置", 23, "#24382d", True), 1)
-        body.addLayout(heading)
-        banner = _mp_banner_path()
-        if os.path.exists(banner):
-            body.addWidget(_MpBanner(banner))
-
-        language = _Surface()
-        box = QVBoxLayout(language)
-        box.setContentsMargins(16, 16, 16, 18)
-        box.setSpacing(12)
-        language_label = _tlabel("界面语言 / Language", 16, "#304c3c", True)
-        box.addWidget(language_label)
-        self.languageBox = ComboBox()
-        self.languageBox.setMinimumWidth(0)
-        self.languageBox.addItems([name for name, code in LANGUAGES])
-        bind(self.languageBox, "界面语言 / Language", "setAccessibleName")
-        language_label.setBuddy(self.languageBox)
-        self.languageBox.currentIndexChanged.connect(self._language_changed)
-        box.addWidget(self.languageBox)
-        self.languageHint = _label("", 12, _MUTED)
-        box.addWidget(self.languageHint)
-        self.languageOverrideHint = _tlabel("本次选择立即生效；下次启动仍优先使用 JEVCHAT_LANG 指定的语言。", 12, _MUTED)
-        box.addWidget(self.languageOverrideHint)
-        body.addWidget(language)
-
-        body.addWidget(_tlabel("调整关系背景，配置判断和起草用的两个模型。", 13, _MUTED))
-        preference = _Surface()
-        box = QVBoxLayout(preference)
-        box.setContentsMargins(16, 16, 16, 18)
-        box.setSpacing(12)
-        box.addWidget(_tlabel("回复偏好", 16, "#304c3c", True))
-        relation_label = _tlabel("你们的关系", 13)
-        box.addWidget(relation_label)
-        self.relationshipBox = ComboBox()
-        self.relationshipBox.setMinimumWidth(0)
-        self.relationshipBox.addItems([T(name) for name, value in _RELATIONSHIPS])
-        bind(self.relationshipBox, "你们的关系", "setAccessibleName")
-        relation_label.setBuddy(self.relationshipBox)
-        box.addWidget(self.relationshipBox)
-        self.relEdit = LineEdit()
-        bind(self.relEdit, "例如：刚认识的朋友，正在慢慢熟悉", "setPlaceholderText")
-        bind(self.relEdit, "自定义关系背景", "setAccessibleName")
-        box.addWidget(self.relEdit)
-        self.relationshipBox.currentIndexChanged.connect(
-            lambda index: self.relEdit.setVisible(_RELATIONSHIPS[index][1] is None)
-        )
-        box.addWidget(self._hint("帮助助手把握称呼、语气和回应分寸。"))
-        style_label = _tlabel("说话风格（可选）", 13)
-        box.addWidget(style_label)
-        self.styleEdit = LineEdit()
-        bind(self.styleEdit, "例如：话少、不用标点、偶尔用 doge、不说客套话", "setPlaceholderText")
-        bind(self.styleEdit, "说话风格", "setAccessibleName")
-        style_label.setBuddy(self.styleEdit)
-        box.addWidget(self.styleEdit)
-        box.addWidget(self._hint("候选本来就照着你最近发的消息模仿；这里可以再补一句你自己的口吻。"))
-        context_label = _tlabel("参考上下文", 13)
-        box.addWidget(context_label)
-        self.contextBox = SpinBox()
-        self.contextBox.setRange(3, 30)
-        bind(self.contextBox, "参考的最近消息条数", "setAccessibleName")
-        context_label.setBuddy(self.contextBox)
-        box.addWidget(self.contextBox)
-        box.addWidget(self._hint(
-            "生成和判断时看最近这么多条消息。太少会丢上下文，太多会稀释重点，建议 6–12。"
-        ))
-        target_row = QHBoxLayout()
-        target_row.addWidget(_tlabel("群聊指定回复对象", 13), 1)
-        self.targetSwitch = SwitchButton()
-        bind(self.targetSwitch, "开", "setOnText")
-        bind(self.targetSwitch, "关", "setOffText")
-        bind(self.targetSwitch, "群聊指定回复对象", "setAccessibleName")
-        target_row.addWidget(self.targetSwitch)
-        box.addLayout(target_row)
-        box.addWidget(self._hint(
-            "开了以后群聊里可以选回复给谁，候选会针对 TA 写，填入时可带 @。关了就正常回复。"
-        ))
-        update_row = QHBoxLayout()
-        update_row.addWidget(_tlabel("启动时检查更新", 13), 1)
-        self.updateSwitch = SwitchButton()
-        bind(self.updateSwitch, "开", "setOnText")
-        bind(self.updateSwitch, "关", "setOffText")
-        bind(self.updateSwitch, "启动时检查更新", "setAccessibleName")
-        update_row.addWidget(self.updateSwitch)
-        box.addLayout(update_row)
-        box.addWidget(self._hint(
-            "只向 GitHub 查最新版本号，不发送任何数据。国内访问 GitHub 慢的话关掉也行。"
-        ))
-        debug_row = QHBoxLayout()
-        debug_row.addWidget(_tlabel("调试视图", 13), 1)
-        self.debugSwitch = SwitchButton()
-        bind(self.debugSwitch, "开", "setOnText")
-        bind(self.debugSwitch, "关", "setOffText")
-        bind(self.debugSwitch, "调试视图", "setAccessibleName")
-        self.debugSwitch.checkedChanged.connect(self._debug_toggled)  # 这个开关立刻生效，不等「保存设置」
-        debug_row.addWidget(self.debugSwitch)
-        box.addLayout(debug_row)
-        box.addWidget(self._hint(
-            "另开一个窗口实时显示截到的画面和识别框：绿 = 我、蓝 = 对方、灰 = 过滤掉的灰字、"
-            "红 = 当成图片丢掉、黄 = 小字丢掉。只在内存里画，不存图。"
-        ))
-        body.addWidget(preference)
-
-        models = _Surface()
-        box = QVBoxLayout(models)
-        box.setContentsMargins(16, 16, 16, 18)
-        box.setSpacing(12)
-        box.addWidget(_tlabel("模型", 16, "#304c3c", True))
-        self._fetched = _Fetched()
-        self._fetched.done.connect(self._models_fetched)
-        self.jev = self._model_group(box, "判断 · Jev", "jev", providers.JEV_PROVIDERS)
-        box.addWidget(self._hint(
-            "判断意图、紧张度，并给三条候选排序。两家给的是同一个 Jev，必填。"
-        ))
-        self.draft = self._model_group(box, "起草 · 语言模型", "draft", providers.DRAFT_PROVIDERS)
-        box.addWidget(self._hint(
-            "写那三条候选。OpenAI / Anthropic / Gemini 三种接口都走各自官方 SDK。"
-            "默认 DeepSeek 官网直连，国内最快。"
-        ))
-        think_row = QHBoxLayout()
-        think_row.addWidget(_tlabel("起草时开启思考模式", 13), 1)
-        self.thinkingSwitch = SwitchButton()
-        bind(self.thinkingSwitch, "开", "setOnText")
-        bind(self.thinkingSwitch, "关", "setOffText")
-        bind(self.thinkingSwitch, "起草时开启思考模式", "setAccessibleName")
-        think_row.addWidget(self.thinkingSwitch)
-        box.addLayout(think_row)
-        box.addWidget(self._hint(
-            lambda: T("关：秒回，够用。开：模型先想再写，更斟酌但慢好几倍、贵一些。只有 {providers} 认这个开关。")
-            .format(providers=" / ".join(providers.THINKING))
-        ))
-        body.addWidget(models)
-        self.settingsFeedback = _label("", 13, _GREEN)
-        self.settingsFeedback.hide()
-        body.addWidget(self.settingsFeedback)
-        actions = QHBoxLayout()
-        back = bind(PushButton(""), "返回")
-        back.clicked.connect(self._back_home)
-        actions.addWidget(back)
-        actions.addStretch(1)
-        self.saveButton = bind(PrimaryPushButton(""), "保存设置")
-        self.saveButton.clicked.connect(self._save)
-        actions.addWidget(self.saveButton)
-        body.addLayout(actions)
-        body.addWidget(self._hint("保存后用于下一次生成的回复。"))
-        body.addStretch(1)
-        self._load_settings()
-
-    def _hint(self, text):
-        """设置页字段下面的灰字说明：记下来，紧凑模式一起隐藏。"""
-        label = _tlabel(text, 12, _MUTED)
-        self._hintLabels.append(label)
-        return label
-
-    def _model_group(self, box, title, kind, table):
-        """一组「来源 / 密钥 / 模型」控件，判断和起草各一份。table 是 core/providers.py 里那张表。"""
-        group = SimpleNamespace(kind=kind, table=table, ids=list(table),
-                                keyTitle="判断" if kind == "jev" else "起草",
-                                stored_key=lambda k=kind: (settings.jev_key() if k == "jev"
-                                                           else settings.llm_key()))
-        heading = QHBoxLayout()
-        heading.addWidget(_tlabel(title, 14, "#304c3c", True), 1)
-        group.keyState = _label("", 12, _GREEN)
-        group.keyState.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
-        heading.addWidget(group.keyState)
-        box.addLayout(heading)
-        source_label = _tlabel("来源", 13)
-        box.addWidget(source_label)
-        group.providerBox = ComboBox()
-        group.providerBox.setMinimumWidth(0)  # 选项文字长短不一，别让它撑开设置页
-        group.providerBox.addItems([table[i].name for i in group.ids])
-        bind(group.providerBox, lambda: f"{T(title)} · {T('来源')}", "setAccessibleName")
-        source_label.setBuddy(group.providerBox)
-        box.addWidget(group.providerBox)
-        if kind == "draft":  # 只有两个「自定义」来源要自己填地址，别的来源这一行藏着
-            self.baseLabel = _label("Base URL", 13)
-            box.addWidget(self.baseLabel)
-            self.baseEdit = LineEdit()
-            bind(self.baseEdit, "https://你的服务/v1", "setPlaceholderText")
-            bind(self.baseEdit, "自定义来源 Base URL", "setAccessibleName")
-            self.baseLabel.setBuddy(self.baseEdit)
-            box.addWidget(self.baseEdit)
-        key_label = _tlabel("密钥", 13)
-        box.addWidget(key_label)
-        group.keyEdit = PasswordLineEdit()
-        bind(group.keyEdit, lambda: f"{T(title)} · {T('密钥')}", "setAccessibleName")
-        key_label.setBuddy(group.keyEdit)
-        group.keyEdit.returnPressed.connect(self._save)
-        box.addWidget(group.keyEdit)
-        box.addWidget(self._hint(
-            "OpenRouter 的 key 或 TypeSafe 的 key，看上面选的来源。" if kind == "jev"
-            else "上面选哪家就填哪家的 key；换来源重填一次，只存这一把。"))
-        model_label = _tlabel("模型", 13)
-        box.addWidget(model_label)
-        row = QHBoxLayout()
-        row.setSpacing(8)
-        group.modelBox = EditableComboBox()  # 能选也能手打，接口新出的模型不用等我改代码
-        group.modelBox.setMinimumWidth(0)
-        bind(group.modelBox, lambda: f"{T(title)} · {T('模型')}", "setAccessibleName")
-        model_label.setBuddy(group.modelBox)
-        row.addWidget(group.modelBox, 1)
-        group.fetchButton = bind(PushButton(""), "获取模型")
-        bind(group.fetchButton, lambda: f"{T(title)} · {T('获取模型')}", "setAccessibleName")
-        group.fetchButton.clicked.connect(lambda: self._fetch_models(group))
-        row.addWidget(group.fetchButton)
-        box.addLayout(row)
-        group.status = _label("", 12, _MUTED)
-        box.addWidget(group.status)
-        group.providerBox.currentIndexChanged.connect(lambda _: self._provider_changed(group))
-        return group
-
-    @staticmethod
-    def _provider_of(group):
-        return group.ids[max(0, group.providerBox.currentIndex())]
-
-    def _provider_changed(self, group):
-        """换来源：模型框回到这家该有的值（存的就是这家才用存的，否则用它的默认），状态清掉。"""
-        provider = self._provider_of(group)
-        saved = settings.jev_provider() if group.kind == "jev" else settings.draft_provider()
-        stored = settings.jev_model() if group.kind == "jev" else settings.draft_model()
-        group.modelBox.clear()
-        group.modelBox.setText(stored if provider == saved else group.table[provider].default)
-        bind(group.status, "", "setText")
-        self._sync_model_fields()
-
-    def _sync_model_fields(self):
-        """两组共用：密钥已配置/未配置、占位文案、自定义 Base URL 行的显隐，
-        外加紧凑模式下把来源按钮上的文字省略——ComboBox 是 QPushButton，
-        minimumSizeHint 按整段文字算，不会自动换行/省略，长名字会把设置页撑宽。"""
-        for group in (self.jev, self.draft):
-            provider = self._provider_of(group)
-            name = group.table[provider].name
-            configured = bool(group.stored_key())
-            bind(group.keyState, "已配置" if configured else "未配置")
-            bind(group.keyEdit, "已配置，留空保留" if configured else
-                 lambda name=name: T("输入 {name} API 密钥").format(name=name), "setPlaceholderText")
-            if self._compact:
-                name = group.providerBox.fontMetrics().elidedText(name, Qt.ElideRight, 180)
-            group.providerBox.setText(name)
-        custom = self._provider_of(self.draft) in providers.CUSTOM
-        self.baseLabel.setVisible(custom)
-        self.baseEdit.setVisible(custom)
-
-    def _fetch_models(self, group):
-        """「获取模型」：拿填的 key（没填就拿存的）去问接口，网络调用丢后台线程。"""
-        provider = self._provider_of(group)
-        custom = group.kind == "draft" and provider in providers.CUSTOM
-        base = self.baseEdit.text().strip() if custom else None
-        key = group.keyEdit.text().strip() or group.stored_key()
-        if not key:
-            bind(group.status, "先填密钥", "setText")
+    # ---------- 系统托盘（后台静默运行） ----------
+    def _init_tray(self):
+        self.tray: QSystemTrayIcon | None = None
+        if not QSystemTrayIcon.isSystemTrayAvailable():
             return
-        if custom and not base:
-            bind(group.status, "先填 Base URL", "setText")
-            return
-        bind(group.status, "获取中…", "setText")
-        group.fetchButton.setEnabled(False)
-        threading.Thread(target=lambda: self._list_models(group, provider, key, base),
-                         daemon=True).start()
+        self.tray = QSystemTrayIcon(self.app_icon, self.app)
+        self.tray.setToolTip("Jev 伴聊 · 后台运行中")
+        menu = QMenu()
+        self._tray_status = QAction("伴聊进行中", menu)
+        self._tray_status.setEnabled(False)
+        menu.addAction(self._tray_status)
+        menu.addSeparator()
 
-    def _list_models(self, group, provider, key, base):
-        """后台线程：判断走 jev_client，起草按协议走 llm；失败把原因一起送回主线程。"""
+        self._tray_toggle = QAction("暂停伴聊", menu)
+        self._tray_toggle.triggered.connect(self._toggle_capture_from_rail)
+        menu.addAction(self._tray_toggle)
+
+        act_cfg = QAction("打开设置", menu)
+        act_cfg.triggered.connect(self.open_settings)
+        menu.addAction(act_cfg)
+
+        act_dir = QAction("打开 MIBO 收集目录", menu)
+        act_dir.triggered.connect(self._open_collected_dir)
+        menu.addAction(act_dir)
+
+        act_theme = QAction("切换浅色 / 深色", menu)
+        act_theme.triggered.connect(self.toggle_theme)
+        menu.addAction(act_theme)
+
+        menu.addSeparator()
+        act_quit = QAction("退出 Jev 伴聊", menu)
+        act_quit.triggered.connect(self.quit_app)
+        menu.addAction(act_quit)
+
+        self.tray.setContextMenu(menu)
+        self.tray.activated.connect(self._on_tray_activated)
+        self.tray.show()
+
+    def _on_tray_activated(self, reason):
+        if reason in (QSystemTrayIcon.DoubleClick, QSystemTrayIcon.Trigger):
+            self.open_settings()
+
+    # ---------- 主题与边框 ----------
+    def _resolve_theme(self) -> str:
+        if self._theme_pref == "auto":
+            return "dark" if self._host_theme == "dark" else "light"
+        return "dark" if self._theme_pref == "dark" else "light"
+
+    def _apply_effective_theme(self):
+        resolved = self._resolve_theme()
+        self._theme = resolved
+        setTheme(Theme.DARK if resolved == "dark" else Theme.LIGHT)
+        self.rail.set_theme(resolved)
+        self.lyrics.set_theme(resolved)
+        self.settings_win.apply_theme(resolved, self._theme_pref)
+        self._refresh_rail_buttons()
+
+    def toggle_theme(self):
+        self.set_theme("dark" if self._theme == "light" else "light")
+
+    def set_theme(self, mode: str):
+        m = str(mode or "light").strip().lower()
+        self._theme_pref = m if m in ("light", "dark", "auto") else "light"
         try:
-            if group.kind == "jev":
-                models = jev_client.list_models(provider, key)
-            else:
-                spec = providers.DRAFT_PROVIDERS[provider]
-                models = llm.list_models(spec.protocol, base or spec.base, key, headers=spec.headers)
-                if spec.keep:  # 目录里混了别的协议时，只留这条路打得通的
-                    models = [m for m in models if spec.keep(m)]
-            reason = "" if models else "这个来源没返回任何模型"
-        except Exception as exc:  # 线程里漏异常会静默吞掉，按钮就永远停在禁用态
-            models, reason = [], str(exc)[:120]
-        self._fetched.done.emit(group, models, reason)
+            settings.set_theme(self._theme_pref)
+        except Exception:
+            pass
+        self._apply_effective_theme()
 
-    def _models_fetched(self, group, models, reason):
-        """回到主线程：填进下拉框，原来选中的还在列表里就留着。"""
-        group.fetchButton.setEnabled(True)
-        if not models:
-            bind(group.status, reason or "获取失败，检查密钥、网络或 Base URL")
+    def set_host_theme(self, mode: str):
+        """接收子进程按聊天窗底色亮度算出的主题；当用户选择「跟随聊天窗」时自动联动。"""
+        detected = "dark" if str(mode).strip().lower() == "dark" else "light"
+        if detected == self._host_theme:
             return
-        current = group.modelBox.text().strip()
-        group.modelBox.clear()
-        group.modelBox.addItems(models)
-        if current in models:
-            group.modelBox.setCurrentIndex(models.index(current))
+        self._host_theme = detected
+        if self._theme_pref == "auto":
+            self._apply_effective_theme()
+
+    def _refresh_glow_visibility(self):
+        glow_on = settings.glow_border()
+        self.rail.set_glow_enabled(glow_on)
+        self.lyrics.set_glow_enabled(glow_on)
+        want = (
+            bool(self._host_hwnd)
+            and self._host_visible
+            and self._capture_on
+            and glow_on
+            and self._host_rect_logical is not None
+        )
+        if want:
+            r = self._host_rect_logical
+            self.glow.setGeometry(r.left - 1, r.top - 1, r.width + 2, r.height + 2)
+            if not self.glow.isVisible():
+                self.glow.show()
         else:
-            group.modelBox.setText(current)  # 手打的没在列表里也不清掉
-        bind(group.status, lambda: T("共 {count} 个").format(count=len(models)))
+            self.glow.hide()
 
-    def _set_group(self, group, provider, model):
-        """把存下来的来源和模型放回一组控件里；填充不算用户操作，别触发换来源的重置。"""
-        group.providerBox.blockSignals(True)
-        group.providerBox.setCurrentIndex(group.ids.index(provider))
-        group.providerBox.blockSignals(False)
-        group.keyEdit.clear()
-        group.modelBox.clear()
-        group.modelBox.setText(model)
-        bind(group.status, "", "setText")
+    # ---------- 微信窗口定位与全场景边界自适应 ----------
+    def set_host_hwnd(self, hwnd: int | None):
+        self._host_hwnd = hwnd
+        self._last_phys_rect = None
+        if not hwnd:
+            self.glow.hide()
+        self._reposition_windows(force=True)
 
-    def _load_language(self):
-        lang = i18n.language()
-        index = next((i for i, (_, code) in enumerate(LANGUAGES) if code == lang), 0)
-        self.languageBox.blockSignals(True)
-        self.languageBox.setCurrentIndex(index)
-        self.languageBox.blockSignals(False)
-        bind(self.languageHint, "选择后立即生效，并自动保存。", "setText")
-        self.languageOverrideHint.setVisible(bool(os.environ.get("JEVCHAT_LANG", "").strip()))
+    def set_host_area(self, area: tuple | None):
+        self._host_area = area
+        if self.lyrics.isVisible():
+            self._reposition_windows(force=True)
 
-    def _language_changed(self, index):
-        if not 0 <= index < len(LANGUAGES):
+    def _own_hwnds(self) -> set[int]:
+        out = set()
+        for w in (self.rail, self.lyrics, self.settings_win, self.glow):
+            try:
+                if w.isVisible():
+                    out.add(int(w.winId()))
+            except Exception:
+                pass
+        return out
+
+    def _phys_to_logical(self, phys: window_track.Rect) -> tuple[window_track.Rect, window_track.Rect, float]:
+        cx, cy = (phys.left + phys.right) // 2, (phys.top + phys.bottom) // 2
+        chosen = self.app.primaryScreen()
+        for scr in self.app.screens():
+            g = scr.geometry()
+            dpr = scr.devicePixelRatio() or 1.0
+            sx0, sy0 = int(g.left() * dpr), int(g.top() * dpr)
+            sx1, sy1 = sx0 + int(g.width() * dpr), sy0 + int(g.height() * dpr)
+            if sx0 <= cx <= sx1 and sy0 <= cy <= sy1:
+                chosen = scr
+                break
+        dpr = chosen.devicePixelRatio() or 1.0
+        ag = chosen.availableGeometry()
+        screen_rc = window_track.Rect(ag.left(), ag.top(), ag.left() + ag.width(), ag.top() + ag.height())
+        win_rc = window_track.Rect(
+            round(phys.left / dpr), round(phys.top / dpr),
+            round(phys.right / dpr), round(phys.bottom / dpr),
+        )
+        return win_rc, screen_rc, dpr
+
+    def _position_fallback(self):
+        ag = self.app.primaryScreen().availableGeometry()
+        self.rail.move(ag.right() - self.rail.width() - 16, ag.top() + 80)
+        lw = min(500, max(320, ag.width() - 120))
+        lh = self.lyrics.expanded_height() if self.lyrics._expanded else self.lyrics.collapsed_height()
+        self.lyrics.setFixedWidth(lw)
+        self.lyrics.resize(lw, lh)
+        self.lyrics.move(ag.left() + (ag.width() - lw) // 2, ag.bottom() - lh - 28)
+
+    def _sync_z_order(self):
+        """将挂件与边框严格插在微信正上方一层，避免凌驾于贴图/截图工具或设置窗之上。"""
+        if not self._host_hwnd or not self._host_visible:
             return
+        hwnds = []
+        for w in (self.lyrics, self.rail, self.glow):
+            try:
+                if w.isVisible():
+                    hwnds.append(int(w.winId()))
+            except Exception:
+                pass
+        if not hwnds:
+            return
+        keep_above = set()
         try:
-            settings.save(lang_text=LANGUAGES[index][1])
+            if self.settings_win.isVisible():
+                keep_above.add(int(self.settings_win.winId()))
         except Exception:
-            self._load_language()
-            bind(self.languageHint, "语言保存失败，请检查配置文件是否可写后重试。", "setText")
-            return
-        i18n.reload(LANGUAGES[index][1])
-        self._retranslate()
-        bind(self.languageHint, "语言已切换并保存。", "setText")
-        if self.on_language_changed:
-            self.on_language_changed()
+            pass
+        window_track.sync_z_order_with_host(self._host_hwnd, hwnds, keep_above_hwnds=keep_above)
 
-    def _retranslate(self):
-        """只重画文字，保留输入、控件状态和进行中的模型请求。"""
-        i18n.retranslate(self.win)
-        blocked = self.relationshipBox.blockSignals(True)
-        for index, (name, _) in enumerate(_RELATIONSHIPS):
-            self.relationshipBox.setItemText(index, T(name))
-        self.relationshipBox.blockSignals(blocked)
-        self._refresh_history_text()
-
-    def _load_settings(self):
-        self._load_language()
-        relationship = settings.relationship()
-        index = next((i for i, (_, value) in enumerate(_RELATIONSHIPS) if value == relationship),
-                     len(_RELATIONSHIPS) - 1)
-        self.relationshipBox.setCurrentIndex(index)
-        self.relEdit.setText(relationship if _RELATIONSHIPS[index][1] is None else "")
-        self.relEdit.setVisible(_RELATIONSHIPS[index][1] is None)
-        self.styleEdit.setText(settings.style())
-        self.contextBox.setValue(settings.context())
-        self.targetSwitch.setChecked(settings.reply_target())
-        self._set_group(self.jev, settings.jev_provider(), settings.jev_model())
-        self._set_group(self.draft, settings.draft_provider(), settings.draft_model())
-        self.baseEdit.setText(settings.draft_base_url())
-        self.thinkingSwitch.setChecked(settings.thinking())
-        self.updateSwitch.setChecked(settings.check_update())
-        self.set_debug_switch(settings.debug_view())  # 屏蔽信号地拨，别在加载时开关一遍窗口
-        self._sync_model_fields()  # 上面屏蔽了信号，这里补一次
-        self.settingsFeedback.hide()
-
-    def _save(self):
-        relationship = _RELATIONSHIPS[self.relationshipBox.currentIndex()][1]
-        relationship = relationship or self.relEdit.text().strip()
-        jev_provider = self._provider_of(self.jev)
-        draft_provider = self._provider_of(self.draft)
-        base = self.baseEdit.text().strip()
-        if not relationship:
-            self._settings_feedback("请填写关系背景，或选择一个已有选项。", error=True)
-            self.relEdit.setFocus()
+    def _track_host(self):
+        if not self._host_hwnd:
             return
-        if draft_provider in providers.CUSTOM and not base:
-            self._settings_feedback("自定义来源要填 Base URL。", error=True)
-            self.baseEdit.setFocus()
+        visible, phys = window_track.get_host_state(self._host_hwnd, self._own_hwnds())
+        if not visible:
+            if self._host_visible:
+                self._host_visible = False
+                self.glow.hide()
+                self.rail.hide()
+                self.lyrics.hide()
             return
-        for group, provider in ((self.jev, jev_provider), (self.draft, draft_provider)):
-            name = group.table[provider].name
-            if not group.keyEdit.text().strip() and not group.stored_key():
-                self._settings_feedback(lambda group=group:
-                                        T("请先填写 {name} 的 API 密钥。").format(name=T(group.keyTitle)), error=True)
-                group.keyEdit.setFocus()
-                return
-            if not group.modelBox.text().strip():
-                self._settings_feedback(lambda: T("{name} 请先获取并选择一个模型。").format(name=name), error=True)
-                group.modelBox.setFocus()
-                return
+        was_hidden = not self._host_visible
+        self._host_visible = True
+        if not self.rail.isVisible():
+            self.rail.show()
+        if was_hidden and self.cands and not self._user_dismissed_lyrics and self._should_show_lyrics():
+            self.lyrics.show()
+        if phys != self._last_phys_rect or was_hidden:
+            self._last_phys_rect = phys
+            self._reposition_windows(force=True)
+        self._sync_z_order()
+
+    def _reposition_windows(self, force: bool = False):
+        if not self._host_hwnd or self._last_phys_rect is None:
+            if force and not self._host_hwnd:
+                self._position_fallback()
+            return
+        win_rc, screen_rc, dpr = self._phys_to_logical(self._last_phys_rect)
+        self._host_rect_logical = win_rc
+
+        rp = window_track.compute_rail_placement(win_rc, screen_rc, self.rail.width(), self.rail.height())
+        self.rail.set_side(rp.side)
+        if rp.side == "inner_right" and self.rail._manual_offset is not None:
+            mx = max(screen_rc.left + 6, min(win_rc.left + self.rail._manual_offset.x(),
+                                             screen_rc.right - self.rail.width() - 6))
+            my = max(screen_rc.top + 6, min(win_rc.top + self.rail._manual_offset.y(),
+                                            screen_rc.bottom - self.rail.height() - 6))
+            self.rail.move(mx, my)
+            rail_x, rail_y = mx, my
+        else:
+            self.rail.move(rp.x, rp.y)
+            rail_x, rail_y = rp.x, rp.y
+
+        # 让 _GlowFrame 在侧耳衔接段留出精确开口，且侧耳复用与 _GlowFrame 同坐标系的蓝紫渐变
+        if rp.side in ("right", "left") and self.rail.isVisible():
+            glow_top = win_rc.top - 1
+            notch_y0 = float(rail_y - glow_top) + 0.5
+            notch_y1 = float(rail_y + self.rail.height() - glow_top) - 0.5
+            self.glow.set_notch((rp.side, notch_y0, notch_y1))
+            # 将微信边框的渐变坐标 (win_rc.left..win_rc.right, win_rc.top..win_rc.bottom) 映射到侧耳局部坐标
+            self.rail.set_gradient_span((
+                float(win_rc.left - rail_x),
+                float(win_rc.top - rail_y),
+                float(win_rc.right - rail_x),
+                float(win_rc.bottom - rail_y),
+            ))
+        else:
+            self.glow.set_notch(None)
+            self.rail.set_gradient_span(None)
+
+        self._refresh_glow_visibility()
+
+        area_logical = None
+        if self._host_area and len(self._host_area) >= 4:
+            area_logical = tuple(round(int(v) / dpr) for v in self._host_area[:4])
+
+        # 先按底边理想宽度计算展开高度，避免从窄右侧（440px）回到底部（560px）时因旧窄宽折行而误判装不下
+        if area_logical is not None:
+            est_w = min(560, max(280, int(area_logical[2]) - int(area_logical[0]) - 20))
+        else:
+            est_w = min(560, max(280, int(win_rc.width * 0.72) - 24))
+        ch = self.lyrics.collapsed_height(for_width=est_w)
+        eh = self.lyrics.expanded_height(for_width=est_w)
+        lp = window_track.compute_lyrics_placement(
+            win_rc, screen_rc, area_logical, ch, eh, expanded=self.lyrics._expanded
+        )
+        # 若最终落在更窄的侧边，再按实际目标宽度重算一次精确高度并贴紧锚点
+        if lp.width != est_w:
+            ch = self.lyrics.collapsed_height(for_width=lp.width)
+            eh = self.lyrics.expanded_height(for_width=lp.width)
+            lp = window_track.compute_lyrics_placement(
+                win_rc, screen_rc, area_logical, ch, eh, expanded=self.lyrics._expanded
+            )
+        self.lyrics.set_expand_dir(lp.expand_dir)
+        target_h = eh if self.lyrics._expanded else ch
+        self.lyrics.setFixedWidth(lp.width)
+        self.lyrics.setFixedHeight(target_h)
+        self.lyrics.move(lp.x, lp.y)
+        self._sync_z_order()
+
+    # ---------- 侧耳状态同步 ----------
+    def _refresh_rail_buttons(self):
+        pal = _THEMES[self._theme]
+        chat = self.current_chat()
+        synced = settings.is_chat_synced(chat) if chat else False
+        muted_reply = settings.is_chat_reply_muted(chat) if chat else False
+        chat_companion_on = self._capture_on and not muted_reply
+
+        if chat_companion_on:
+            self.rail.chatBtn.set_state("伴聊", dot_color=pal["accent"], active=True, muted=False)
+            tip_chat = (f"「{chat}」伴聊已开启 · 点击关闭（自动记住本会话设置）"
+                        if chat else "伴聊已开启 · 点开聊天会话后可按对话单独开关")
+            self.rail.chatBtn.setToolTip(tip_chat)
+        elif not self._capture_on:
+            self.rail.chatBtn.set_state("伴聊", dot_color=pal["gray_dot"], active=False, muted=True)
+            self.rail.chatBtn.setToolTip("全局采集已暂停 · 点击恢复伴聊")
+        else:
+            self.rail.chatBtn.set_state("伴聊", dot_color=pal["gray_dot"], active=False, muted=True)
+            self.rail.chatBtn.setToolTip(f"「{chat}」伴聊已关闭 · 点击开启（自动记住本会话设置）")
+        # 外缘边框仅在全局暂停时切换灰框，保证微光细框与挂耳无缝连贯
+        self.rail.set_paused(not self._capture_on)
+
+        if synced and self._capture_on:
+            self.rail.syncBtn.set_state("同步", dot_color=pal["mibo"], active=True, muted=False)
+            extra = "（本会话已关伴聊，静默仅同步）" if muted_reply else ""
+            self.rail.syncBtn.setToolTip(f"「{chat}」同步已开启{extra}\n点击关闭 · 自动记住本会话设置")
+        else:
+            self.rail.syncBtn.set_state("同步", dot_color=None, active=False, muted=True)
+            if not self._capture_on:
+                tip = "全局采集已暂停"
+            else:
+                tip = f"点击开启「{chat}」同步给 MIBO" if chat else "打开聊天会话后可在此一键开启同步"
+            self.rail.syncBtn.setToolTip(tip)
+
+        self.rail.settingsBtn.set_state("设置", dot_color="#f43f5e" if self._has_update else None,
+                                        active=False, muted=False)
+        if self._has_update and self.settings_win._update_info:
+            latest, _ = self.settings_win._update_info
+            self.rail.settingsBtn.setToolTip(f"发现新版本 v{latest} · 点击打开设置")
+        else:
+            self.rail.settingsBtn.setToolTip("打开设置")
+
+        if self.tray is not None:
+            if not self._capture_on:
+                st = "全局采集已暂停"
+            elif chat and muted_reply:
+                st = "当前会话伴聊已关闭"
+            else:
+                st = "伴聊进行中"
+            self._tray_status.setText(f"{st} · {chat}" if chat else st)
+            self._tray_toggle.setText("暂停全局采集" if self._capture_on else "恢复全局采集")
+        self._refresh_glow_visibility()
+        self._refresh_recall_pill()
+
+    def _refresh_recall_pill(self):
+        show_recall = (
+            bool(self.cands)
+            and self._current
+            and self._should_show_lyrics()
+            and not self.lyrics.isVisible()
+            and not self.rail._collapsed
+        )
+        if show_recall:
+            self.rail.recallBtn.setText(f"{len(self.cands)}条")
+            self.rail.recallBtn.setToolTip("点击重新展开刚才的回复建议")
+        self.rail.recallBtn.setVisible(show_recall)
+        self.rail._sync_size()
+
+    def _toggle_chat_companion_from_rail(self):
+        """挂耳「伴聊」按钮：按当前会话切换伴聊开/关并持久化记住（若全局采集已暂停则先恢复全局采集）。"""
+        if not self._capture_on:
+            self.set_capture(True)
+            if self.on_toggle_capture:
+                self.on_toggle_capture(True)
+            chat = self.current_chat()
+            if chat and settings.is_chat_reply_muted(chat):
+                self._set_chat_reply_enabled(chat, True)
+            return
+        chat = self.current_chat()
+        if not chat:
+            self.lyrics.show_toast("尚未识别到聊天会话，请先点开任意聊天窗口", level="warn", duration_ms=2000)
+            self._show_lyrics_bar(force_toast=True)
+            return
+        currently_enabled = not settings.is_chat_reply_muted(chat)
+        self._set_chat_reply_enabled(chat, not currently_enabled)
+
+    def _toggle_capture_from_rail(self):
+        """全局暂停 / 恢复读屏采集（系统托盘 & 挂耳右键入口）。"""
+        new_on = not self._capture_on
+        self.set_capture(new_on)
+        if self.on_toggle_capture:
+            self.on_toggle_capture(new_on)
+
+    def _toggle_sync_from_rail(self):
+        chat = self.current_chat()
+        if not chat:
+            self.lyrics.show_toast("尚未识别到微信会话，请先点开任意聊天窗口", level="warn", duration_ms=2000)
+            self._show_lyrics_bar(force_toast=True)
+            return
+        self._set_chat_synced(chat, not settings.is_chat_synced(chat))
+
+    def _set_chat_synced(self, chat: str, on: bool):
+        settings.set_chat_synced(chat, on)
+        self._refresh_rail_buttons()
+        self.settings_win.refresh_sync_summary()
+        if self.on_toggle_sync:
+            self.on_toggle_sync(chat, on)
+
+    def _set_chat_reply_enabled(self, chat: str, enabled: bool):
+        settings.set_chat_reply_muted(chat, not enabled)
+        if not enabled:
+            self._busy = False
+            self._current = False
+            self.cands = []
+            self.lyrics.set_pending_refresh(False)
+            self.lyrics.set_expanded(False)
+            self.lyrics.hide()
+        else:
+            self._user_dismissed_lyrics = False
+        self._refresh_rail_buttons()
+        self.settings_win.refresh_sync_summary()
+        if self.on_toggle_reply_mute:
+            self.on_toggle_reply_mute(chat, not enabled)
+
+    def _pick_target(self, chat: str, name: str):
+        senders, _ = self.targets.get(chat, ([], None))
+        self.targets[chat] = (senders, name)
+        if self.on_target_change:
+            self.on_target_change(chat, name)
+
+    def _trigger_manual_refresh(self):
+        self.lyrics.set_pending_refresh(False)
+        if self.on_manual_refresh:
+            self.on_manual_refresh(self.current_chat())
+
+    def _recall_lyrics(self):
+        if self.cands:
+            self._user_dismissed_lyrics = False
+            self.lyrics.render_current()
+            self._show_lyrics_bar()
+            self._refresh_recall_pill()
+
+    def _toggle_lyrics_visibility(self):
+        if self.lyrics.isVisible():
+            self.lyrics._dismiss()
+        else:
+            self._recall_lyrics()
+
+    def _open_collected_dir(self):
+        path = collector.collected_dir()
         try:
-            settings.save(relationship, self.contextBox.value(),
-                          jev_provider_text=jev_provider,
-                          jev_key_text=self.jev.keyEdit.text().strip() or None,
-                          jev_model_text=self.jev.modelBox.text().strip(),
-                          draft_provider_text=draft_provider,
-                          llm_key_text=self.draft.keyEdit.text().strip() or None,
-                          draft_model_text=self.draft.modelBox.text().strip(),
-                          draft_base_url_text=base,
-                          reply_target_on=self.targetSwitch.isChecked(),
-                          style_text=self.styleEdit.text().strip(),
-                          thinking_on=self.thinkingSwitch.isChecked(),
-                          check_update_on=self.updateSwitch.isChecked())
+            os.makedirs(path, exist_ok=True)
+            os.startfile(path)  # type: ignore[attr-defined]
         except Exception:
-            self._settings_feedback("保存失败，请检查配置文件是否可写后重试。", error=True)
+            pass
+
+    def _should_show_lyrics(self) -> bool:
+        if not self._capture_on or not self._host_visible:
+            return False
+        chat = self.current_chat()
+        if chat and settings.is_chat_reply_muted(chat):
+            return False
+        return True
+
+    def _show_lyrics_bar(self, *, force_toast: bool = False):
+        if not self._host_visible:
             return
-        self._load_settings()
-        self._render_targets()  # 开关刚改过，回到首页时这一行该显该藏得重算一次
-        self._settings_feedback("设置已保存，将用于下一次回复。")
-        self.setupButton.hide()
-        if not self.cands and not self._busy:
-            self._empty_text()
-            self.set_status("设置已就绪，等待新消息", "idle")
+        if not force_toast and not self._should_show_lyrics():
+            self.lyrics.hide()
+            self._refresh_recall_pill()
+            return
+        self._reposition_windows(force=True)
+        self.lyrics.show()
+        self._refresh_recall_pill()
 
-    def _debug_toggled(self, on):
-        """调试视图独立于「保存设置」：拨一下就开窗/收窗，顺手落盘，重启还在。"""
-        settings.save(debug_view_on=on)
-        if self.on_toggle_debug:
-            self.on_toggle_debug(on)
+    # ---------- 对外兼容 API ----------
+    def has_active_suggestions(self) -> bool:
+        """当前是否正有有效建议展示在界面上（供群聊待发保护判断）。"""
+        return bool(self.cands) and self._current and self.lyrics.isVisible() and not self.lyrics._loading
 
-    def set_debug_switch(self, on):
-        """调试窗被用户直接关掉时把开关拨回去；屏蔽信号，免得又回调一圈。"""
-        self.debugSwitch.blockSignals(True)
-        self.debugSwitch.setChecked(on)
-        self.debugSwitch.blockSignals(False)
-
-    def _settings_feedback(self, text, error=False):
-        color = "#b44832" if error else _GREEN
-        qss = f"BodyLabel {{ color: {color}; background: transparent; }}"
-        setCustomStyleSheet(self.settingsFeedback, qss, qss)
-        bind(self.settingsFeedback, text)
-        self.settingsFeedback.show()
+    def set_pending_refresh(self, pending: bool):
+        self.lyrics.set_pending_refresh(pending)
 
     def open_settings(self):
-        if self.pages.currentWidget() != self.settingsPage:
-            self._load_settings()
-        self.pages.setCurrentWidget(self.settingsPage)
-        self.settingsButton.setEnabled(False)
-        self.languageBox.setFocus()
-        self.settingsPage.verticalScrollBar().setValue(0)
+        self.settings_win.load()
+        self.settings_win.show()
+        self.settings_win.raise_()
+        self.settings_win.activateWindow()
+        self._sync_z_order()
+        QTimer.singleShot(0, self._sync_z_order)
 
-    def _back_home(self):
-        self.jev.keyEdit.clear()
-        self.draft.keyEdit.clear()
-        self.pages.setCurrentWidget(self.home)
-        self.settingsButton.setEnabled(True)
+    def set_debug_switch(self, on: bool):
+        self.settings_win.set_debug_switch(on)
 
-    def _fill(self, index):
+    def set_sample_count(self, count: int):
+        self._sample_count = int(count)
+        self.settings_win.refresh_sample_nudge(self._sample_count)
+
+    def refresh_persona_ui(self):
+        self.settings_win.refresh_persona_summary()
+        self.settings_win.refresh_sample_nudge(self._sample_count)
+
+    def _fill(self, index: int) -> bool:
         if self._busy or not self._current or index >= len(self.cands):
-            return
+            return False
         try:
             self.on_fill(self.cands[index])
+            return True
         except Exception as e:
-            # 状态栏保持友好文案；真实原因和压缩堆栈进聊天记录，认得出是哪一步炸的
             import traceback
-            self.set_status("未能填入，请确认聊天窗口可用后重试，或复制回复。", "error")
             self.log(f"[填入失败] {type(e).__name__}: {e}")
             self.log(f"[填入失败堆栈] {' '.join(traceback.format_exc().split())[:300]}")
-            return
-        self.set_status("已尝试填入，请确认内容后发送。", "success")
+            self.lyrics.show_toast("未能填入，请确认微信窗口可见后重试，或点右侧复制", level="danger",
+                                   duration_ms=2600, hide_after=False)
+            self._show_lyrics_bar()
+            return False
 
-    def _copy(self, index):
-        if self._busy or not self._current or index >= len(self.cands):
+    def _copy(self, index: int):
+        if index >= len(self.cands):
             return
         self.app.clipboard().setText(self.cands[index])
-        self.set_status("回复已复制，可粘贴并修改。", "success")
+        self.lyrics.show_toast("已复制到剪贴板", level="normal", duration_ms=1300, hide_after=False)
 
-    def _capture_toggled(self, on):
-        """用户自己拨的开关：界面先改，再通知父进程去开/停采集。"""
-        self._capture_text(on)
-        if self.on_toggle_capture:
-            self.on_toggle_capture(on)
+    def set_update(self, latest: str, url: str):
+        self._has_update = True
+        self.settings_win.set_update_info(latest, url)
+        self._refresh_rail_buttons()
 
-    def set_update(self, latest, url):
-        """main.py 后台线程查到比当前新的版本才会调这个。只显示版本号和 Release 链接，别的什么都没有。"""
-        bind(self.updateLabel, lambda: T("有新版本 v{version}").format(version=latest))
-        self.updateLink.setUrl(url)
-        self.updateBar.show()
+    def set_capture(self, on: bool, reason: str = ""):
+        self._capture_on = bool(on)
+        if not self._capture_on:
+            self._busy = False
+            self.lyrics.set_pending_refresh(False)
+            self.lyrics.set_expanded(False)
+            self.lyrics.hide()
+        self._refresh_rail_buttons()
+        if not on and reason:
+            self.log(reason)
 
-    def set_capture(self, on, reason=""):
-        """父进程回报的状态：只改界面，不回调（不然和父进程来回打架）。reason 为空用默认说明。"""
-        self.captureSwitch.blockSignals(True)
-        self.captureSwitch.setChecked(on)
-        self.captureSwitch.blockSignals(False)
-        self._capture_text(on, reason)
-
-    def _capture_text(self, on, reason=""):
-        """开关状态对应的状态行和空态文案。已有的候选不受影响，暂停了照样能填入/复制。"""
-        configured = settings.has_key()
-        if not on:
-            self.set_status(reason or "采集已暂停，聊天内容不再读取", "warning")
-        elif configured:
-            self.set_status("等待新消息", "idle")
-        else:
-            self.set_status("请先在设置中配置模型", "warning")
-        if self._busy or self.cands:  # 正在生成或已有候选时，空态卡片本来就看不见
-            return
-        if not on:
-            bind(self.emptyTitle, "采集已暂停", "setText")
-            bind(self.emptyHint, "聊天内容暂时不再读取。\n打开标题栏的开关，继续接收新消息。", "setText")
-            self.setupButton.setVisible(not configured)
-        else:
-            self._empty_text()
-
-    def set_busy(self, busy):
-        self._busy = busy
-        self.progress.setVisible(busy)
+    def set_busy(self, busy: bool):
+        self._busy = bool(busy)
         if busy:
             self.invalidate_replies()
-            self.progress.start()
-            self.set_status("正在根据新消息整理回复…", "busy")
-            if not self.cands:
-                bind(self.emptyTitle, "正在想一句合适的回复", "setText")
-                bind(self.emptyHint, "正在结合上下文生成建议，稍等一下。", "setText")
-                self.setupButton.hide()
+            if self._should_show_lyrics():
+                self._user_dismissed_lyrics = False
+                self.lyrics.set_loading("正在结合语境整理回复…")
+                self._show_lyrics_bar()
         else:
-            self.progress.stop()
-            if not self.cands:
-                self._empty_text()
-        for card in self.cards:
-            card.set_available(self._current and not busy)
-
-    def _empty_text(self):
-        """空态卡片的默认文案，配好没配好两套说法。"""
-        configured = settings.has_key()
-        bind(self.emptyTitle, "等待对方的新消息" if configured else "先设置，再开始")
-        bind(self.emptyHint, "保持聊天窗口打开。\n收到新消息后，回复建议会出现在这里。"
-                            if configured else "配置模型和关系背景，\n让建议更贴近你们的对话。")
-        self.setupButton.setVisible(not configured)
+            if not self.cands and self.lyrics.isVisible() and not self.lyrics._toast_text:
+                self.lyrics.hide()
+                self._refresh_recall_pill()
 
     def invalidate_replies(self):
         self._current = False
-        if self.cands:
-            bind(self.updated, "上次建议", "setText")
-        for card in self.cards:
-            card.set_available(False)
+        self._refresh_recall_pill()
 
-    def set_status(self, text, kind="idle"):
-        colors = {"idle": _MUTED, "busy": _GREEN, "success": _GREEN,
-                  "warning": "#93611d", "error": "#b44832"}
-        markers = {"idle": "●", "busy": "●", "success": "✓", "warning": "!", "error": "!"}
-        qss = f"BodyLabel {{ color: {colors.get(kind, _MUTED)}; background: transparent; }}"
-        setCustomStyleSheet(self.status, qss, qss)
-        bind(self.status, lambda: f"{markers.get(kind, '●')}  {text() if callable(text) else T(text)}")
-        if kind == "error" and self._busy:
-            self.set_busy(False)
-        if kind == "error" and not self.cands:
-            bind(self.emptyTitle, "暂时没有可用的回复", "setText")
-            bind(self.emptyHint, "请按上方提示处理。收到新的对方消息后会再次尝试。", "setText")
-            self.setupButton.setVisible(not settings.has_key())
-
-    def _toggle_history(self):
-        self.feed.setVisible(self.feed.isHidden())
-        self._history_title()
-
-    def _history_title(self):
-        action = "展开聊天记录" if self.feed.isHidden() else "收起聊天记录"
-        count = self.counts.get(self._shown, 0)
-        bind(self.historyButton, lambda: T(action) + (f" · {count}" if count else ""))
-
-    @staticmethod
-    def _log_text(entry):
-        if isinstance(entry, str):  # 诊断信息保持原文
-            return entry
-        who, name, text, timestamp = entry
-        speaker = (name or T("对方")) if who == "her" else T("我")
-        return f"{timestamp}  {speaker}\n{text}\n"
-
-    def _refresh_history_text(self):
-        bar = self.feed.verticalScrollBar()
-        position = bar.value()
-        follow = position >= bar.maximum() - 4
-        self.feed.setPlainText("\n".join(self._log_text(entry) for entry in self._feed_entries))
-        bar.setValue(bar.maximum() if follow else position)
+    def set_status(self, text, kind: str = "idle"):
+        msg = text() if callable(text) else T(text)
+        if kind == "error":
+            self._busy = False
+            if self._should_show_lyrics():
+                self.lyrics.show_toast(msg, level="danger", duration_ms=3200, hide_after=True)
+                self._show_lyrics_bar(force_toast=True)
+        elif kind == "warning" and ("密钥" in msg or "模型" in msg):
+            if self._should_show_lyrics():
+                self.lyrics.show_toast(msg, level="warn", duration_ms=3200, hide_after=True)
+                self._show_lyrics_bar(force_toast=True)
+        elif "你已回复" in msg:
+            self.lyrics.hide()
+            self._refresh_recall_pill()
 
     def log(self, line):
-        """采集状态行：只进正在看的那个会话，不按会话存。"""
-        bar = self.feed.verticalScrollBar()
-        follow = self.feed.isHidden() or bar.value() >= bar.maximum() - 4
-        self._feed_entries.append(line)
-        del self._feed_entries[:-_LOG_LINES]
-        self.feed.appendPlainText(self._log_text(line))
-        if follow:
-            bar.setValue(bar.maximum())
+        if isinstance(line, str):
+            text = line
+        else:
+            who, name, body, ts = line
+            speaker = (name or T("对方")) if who == "her" else T("我")
+            text = f"{ts}  {speaker}: {body}"
+        self.settings_win.feed.appendPlainText(text)
 
     def log_message(self, who, text, name="", timestamp=None, chat=None):
-        """按会话存一份；只有正在看的那个会往显示区里写。"""
         chat = chat or self._shown
         timestamp = timestamp or datetime.now().strftime("%H:%M")
         self.counts[chat] = self.counts.get(chat, 0) + 1
@@ -1081,175 +1929,116 @@ class Overlay:
         del lines[:-_LOG_LINES]
         if who == "her":
             self.hers[chat] = text
-        self._add_chat(chat)
-        if chat != self._shown:
-            return
-        self.log(lines[-1])
-        if who == "her":
-            self._show_latest(text)
-        self._history_title()
+        if chat == self._shown:
+            self.log(lines[-1])
 
-    def _show_latest(self, text):
-        self.latest.setText(text if len(text) <= 120 else text[:120] + "…")
-        self.latest.setToolTip(text)
-        self.context.show()
-
-    def current_chat(self):
-        """界面上正在看的会话（不一定是微信当前开着的那个）。"""
+    def current_chat(self) -> str:
         return self._shown
 
-    def set_chat(self, title):
-        """微信切到了哪个会话：登记进下拉框并自动跟过去，不触发用户选择的回调。"""
+    def set_chat(self, title: str):
         if not title:
             return
-        browsing = self._shown != self._chat  # 正看着的就是它、但之前是「浏览中」：也得重画，把填入放开
+        changed = title != self._shown or title != self._chat
         self._chat = title
-        self._add_chat(title)
-        if title != self._shown or browsing:
-            self.chatBox.blockSignals(True)
-            self.chatBox.setCurrentIndex(self.chatBox.findText(title))
-            self.chatBox.blockSignals(False)
-            self._switch_to(title)
-        self._follow_text()
-
-    def _add_chat(self, title):
-        """新会话自动进下拉框；addItem 添第一条时会自己选中，别让它触发切换。"""
-        if not title or self.chatBox.findText(title) >= 0:
-            return
-        self.chatBox.blockSignals(True)
-        self.chatBox.addItem(title)
-        self.chatBox.blockSignals(False)
-
-    def _on_chat_selected(self, index):
-        """用户自己挑了一个会话：只换看的内容，微信那边不动。"""
-        title = self.chatBox.itemText(index)
-        if title and title != self._shown:
-            self._switch_to(title)
-
-    def _switch_to(self, title):
-        """换正在看的会话：记录、对方最近说、条数、上次的建议一起换过去。"""
         self._shown = title
-        self._feed_entries = list(self.feeds.get(title, []))
-        self._refresh_history_text()
-        self.feed.verticalScrollBar().setValue(self.feed.verticalScrollBar().maximum())
-        her = self.hers.get(title)
-        if her:
-            self._show_latest(her)
-        else:
-            self.context.hide()
-        self._history_title()
-        self._follow_text()
-        self._render_targets()
-        self.show_cached(self.result_of(title) if self.result_of else None)
+        if changed:
+            self._user_dismissed_lyrics = False
+            self.lyrics.set_pending_refresh(False)
+            self.settings_win.feed.clear()
+            for entry in self.feeds.get(title, []):
+                self.log(entry)
+            self._refresh_rail_buttons()
+            self.settings_win.refresh_sync_summary()
+            cached = self.result_of(title) if self.result_of else None
+            self.show_cached(cached)
 
-    def set_targets(self, chat, senders, current):
-        """某个会话的发言人名单（最近的在前）和当前回复对象；正看着它才重画。"""
+    def set_targets(self, chat: str, senders: list[str], current: str | None):
         self.targets[chat] = (list(senders), current)
-        if chat == self._shown:
-            self._render_targets()
 
-    def _render_targets(self):
-        """开关关着、或这个会话没有发言人（单聊），这一行就不出现。
-        重填下拉框时屏蔽信号，别把自己的填充当成用户挑的。"""
-        senders, current = self.targets.get(self._shown, ([], None))
-        visible = bool(senders) and settings.reply_target()
-        self.targetRow.setVisible(visible)
-        if not visible:
-            return
-        self.targetBox.blockSignals(True)
-        self.targetBox.clear()
-        self.targetBox.addItems(senders)
-        self.targetBox.setCurrentIndex(senders.index(current) if current in senders else 0)
-        self.targetBox.blockSignals(False)
-
-    def _on_target_selected(self, index):
-        """用户挑了回复对象。浏览别的会话时改的就是那个会话的对象——记录、候选也都按会话走，口径一致。"""
-        name = self.targetBox.itemText(index)
-        if not name:
-            return
-        senders, _ = self.targets.get(self._shown, ([], None))
-        self.targets[self._shown] = (senders, name)
-        self.set_status(lambda: T("按「{name}」重新生成…").format(name=name), "busy")
-        if self.on_target_change:
-            self.on_target_change(self._shown, name)
-
-    def at_prefix_enabled(self):
-        """填入时要不要带「@名字 」前缀（只记在界面上，不落盘）。"""
-        return self.atCheck.isChecked()
-
-    def _follow_text(self):
-        bind(self.chatFollow, ("跟随" if self._shown == self._chat else "浏览中") if self._chat else "")
+    def at_prefix_enabled(self) -> bool:
+        return self.settings_win.atCheck.isChecked()
 
     def show_cached(self, result):
-        """把某个会话上次的结果放回界面；没有就回到空态。浏览别的会话时只给看不给填——
-        微信当前开着的不是它，填进去就串会话了。"""
-        if result:
+        if result and self._should_show_lyrics():
             self.show(result)
         else:
             self.cands = []
-            self._clear_cards()
-            self.insight.hide()
-            self.referenceNote.hide()
-            self.empty.show()
-            bind(self.updated, "", "setText")
-            self._empty_text()
-        if self._shown != self._chat:
-            self.invalidate_replies()
-            self.set_status(lambda: T("正在浏览「{name}」，只看不填；切回这个会话才能用。").format(name=self._shown))
+            self._current = False
+            self.lyrics.hide()
+            self._refresh_recall_pill()
 
-    def show(self, result):
-        """按推荐顺序展示，按钮始终绑定 candidates 的原始索引。"""
-        self.cands = result["candidates"]
-        self.set_busy(False)
+    def show(self, result: dict):
+        self.cands = list(result.get("candidates") or [])
+        self._busy = False
         self._current = bool(self.cands)
-        self._clear_cards()
+        if not self.cands:
+            self.lyrics.hide()
+            self._refresh_recall_pill()
+            return
         best = result.get("best_index", 0)
         if best not in range(len(self.cands)):
             best = 0
         raw_scores = result.get("scores") or []
         scores = [raw_scores[i] if i < len(raw_scores) else None for i in range(len(self.cands))]
-        if not any(scores):  # 全 0/None（旧结果或接口未返回）就不展示百分比
+        if not any(scores):
             scores = [None] * len(self.cands)
-        # 按概率降序排，推荐位（API 给的 choice）强制第一，同分按原索引
         order = sorted(range(len(self.cands)), key=lambda i: (i != best, -(scores[i] or 0), i))
-        for position, index in enumerate(order):
-            card = _ReplyCard(self, index, recommended=index == best, number=position, score=scores[index])
-            self.replyBox.addWidget(card)
-            self.cards.append(card)
-        reply_to = result.get("reply_to")
-        bind(self.insightTitle, lambda: T("对话参考 · 回复给 {name}").format(name=reply_to)
-             if reply_to else T("对话参考"))
+
         answers = result.get("answers") or {}
-        bind(self.summary, lambda: T("建议：") + _choice(answers, "best_action"))
-        bind(self.intent, lambda: T("可能意图 · ") + _choice(answers, "true_intent") +
-                                 "\n" + T("可能需要 · ") + _choice(answers, "she_needs"))
+        action_txt = _choice(answers, "best_action")
+        intent_txt = _choice(answers, "true_intent")
         score = (answers.get("danger_level") or {}).get("score")
         valid_score = isinstance(score, (int, float)) and isfinite(score) and 0 <= score <= 9
-        bind(self.tension, lambda: f"{T('紧张度')} {score:.0f}/9" if valid_score else T("紧张度待判断"))
-        color = "#996819" if valid_score and score >= 3 else _MUTED
+        reply_to = result.get("reply_to")
+
+        parts = [f"建议：{action_txt}", intent_txt]
+        if valid_score:
+            parts.append(f"紧张度 {score:.0f}/9")
+        if reply_to:
+            parts.append(f"回复给 {reply_to}")
+        summary_line = " · ".join(parts)
+
+        top_score = scores[order[0]]
+        # 极简顶栏文案：平时克制清爽，仅高紧张度或指定对象时凸显提示
         if valid_score and score >= 6:
-            color = "#b44832"
-        qss = f"BodyLabel {{ color: {color}; background: transparent; }}"
-        setCustomStyleSheet(self.tension, qss, qss)
-        self.empty.setVisible(not self.cands)
-        self.insight.setVisible(bool(self.cands))
-        self.referenceNote.setVisible(bool(self.cands) and not self._compact)
-        updated_at = datetime.now().strftime("%H:%M")
-        bind(self.updated, lambda: updated_at + " " + T("更新"))
-        if self.cands:
-            self.set_status("建议已更新，选一句适合你的回复", "success")
+            badge_level = "danger"
+            badge_text = f"⚠ 紧张{score:.0f}"
+            header_hint = f"⚠ 紧张度 {score:.0f}/9 · 建议：{action_txt}"
+        elif valid_score and score >= 4:
+            badge_level = "warn"
+            badge_text = f"● 留意"
+            header_hint = f"● {intent_txt} · 建议：{action_txt}"
+        elif result.get("partial"):
+            badge_level = "normal"
+            badge_text = "✦ 推荐"
+            header_hint = f"{len(self.cands)} 条建议 · 点击直接填入（排序中…）"
         else:
-            self.set_status("未生成可用回复，请等待下一条新消息。", "error")
+            badge_level = "normal"
+            badge_text = f"★ {round(top_score * 100)}%" if top_score is not None else "★ 推荐"
+            header_hint = (f"回复给 {reply_to} · 点击填入" if reply_to
+                           else f"{len(self.cands)} 条建议 · 点击直接填入")
 
-    def _clear_cards(self):
-        for card in self.cards:
-            self.replyBox.removeWidget(card)
-            card.hide()
-            card.deleteLater()
-        self.cards = []
+        # 若是从极速首稿升级为最终排序结果，保留用户当前的展开状态不突然合上
+        preserve = self.lyrics.isVisible() and not self.lyrics._loading and self.lyrics._expanded
+        self.lyrics.set_results(order, best, scores, summary_line, header_hint,
+                                badge_text, badge_level, preserve_expand=preserve)
+        if self._should_show_lyrics() and not self._user_dismissed_lyrics:
+            self._show_lyrics_bar()
+        else:
+            self.lyrics.hide()
+            self._refresh_recall_pill()
 
-    def after(self, ms, fn):
+    def after(self, ms: int, fn):
         QTimer.singleShot(ms, fn)
+
+    def quit_app(self):
+        if self.tray is not None:
+            self.tray.hide()
+        self.glow.hide()
+        self.rail.hide()
+        self.lyrics.hide()
+        self.settings_win.hide()
+        self.app.quit()
 
     def run(self):
         self.app.exec()

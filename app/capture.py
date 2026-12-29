@@ -2,6 +2,7 @@
 """找聊天窗口 + Windows Graphics Capture 盯着它 + 从帧里定位消息区。帧全程内存，绝不落盘。"""
 import ctypes
 import os
+import sys
 import time
 from ctypes import wintypes
 
@@ -119,10 +120,14 @@ class Capture:
         self.settle, self.max_wait = settle, max_wait
         self.shape = self.area = self.last = self.pending = None
         self.t = self.t0 = 0.0
-        # 包装层默认 cursor_capture=True，会去调 SetIsCursorCaptureEnabled。
-        # 这个属性要 Win10 2004（build 19041）才有，1909 及更早直接抛 CursorConfigUnsupported。
-        # 显式 None 走系统默认，不去切换；draw_border 同理。
-        cap = WindowsCapture(cursor_capture=None, draw_border=None, window_hwnd=hwnd)
+        # Win11 (build >= 22000) 支持关闭系统自带的粗黄框（draw_border=False），
+        # 改由我们自绘纤细的蓝紫渐变微光边框；Win10 2004 以下自动回退 None，绝不抛错。
+        win_build = getattr(sys.getwindowsversion(), "build", 0) if sys.platform == "win32" else 0
+        want_border = False if win_build >= 22000 else None
+        try:
+            cap = WindowsCapture(cursor_capture=None, draw_border=want_border, window_hwnd=hwnd)
+        except Exception:
+            cap = WindowsCapture(cursor_capture=None, draw_border=None, window_hwnd=hwnd)
         cap.event(self.on_frame_arrived)
         cap.event(self.on_closed)
         self.ctl = cap.start_free_threaded()

@@ -1,0 +1,459 @@
+# -*- coding: utf-8 -*-
+"""全面自测脚本：覆盖收集通道（含自定义目录）、群聊噪点过滤、窗口不挡输入框、流线侧耳与后台托盘。
+
+运行方式（在 jev-chat-windows 根目录）：
+    .venv\\Scripts\\python.exe tests\\test_jev_redesign.py
+"""
+from __future__ import annotations
+
+import json
+import os
+import sys
+import tempfile
+from pathlib import Path
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from app import collector, persona, settings, single_instance, update, window_track
+from core import cli_agents, draft, engine, questions
+
+
+def test_collector_and_custom_dir():
+    """覆盖收集通道 5 项标准 + 自定义落盘目录 + 新开关持久化。"""
+    with tempfile.TemporaryDirectory() as tmp:
+        cfg_path = os.path.join(tmp, "config.json")
+        custom_dir = os.path.join(tmp, "my_mibo_vault")
+
+        with patch.object(settings, "_CONFIG", cfg_path):
+            assert settings.is_chat_synced("AI 效率讨论群") is False
+            settings.set_chat_synced("AI 效率讨论群", True)
+            settings.save(
+                collected_dir_text=custom_dir,
+                glow_border_on=True,
+                group_noise_filter_on=True,
+                protect_pending_reply_on=True,
+                theme_text="dark",
+                update_repo_text="my-org/my-jev",
+            )
+            assert settings.collected_dir() == custom_dir
+            assert collector.collected_dir() == custom_dir
+            assert settings.is_chat_synced("AI 效率讨论群") is True
+            assert settings.glow_border() is True
+            assert settings.group_noise_filter() is True
+            assert settings.protect_pending_reply() is True
+            assert settings.theme() == "dark"
+            assert settings.update_repo() == "my-org/my-jev"
+
+            # 不传 base_dir 时自动落入自定义目录
+            assert collector.collect("摸鱼小群", "her", "张三", "不该写入") is False
+            assert not os.path.exists(custom_dir)
+
+            assert collector.collect("AI 效率讨论群", "her", "老王", "真的好东西") is True
+            assert collector.collect("AI 效率讨论群", "me", None, "确实顺手") is True
+
+            fp = collector.chat_file_path("AI 效率讨论群")
+            assert os.path.dirname(fp) == custom_dir
+            with open(fp, encoding="utf-8") as f:
+                rows = [json.loads(ln) for ln in f if ln.strip()]
+            assert len(rows) == 2
+            assert rows[0]["who"] == "her" and rows[0]["name"] == "老王"
+            assert rows[1]["who"] == "me" and rows[1]["name"] is None
+
+            # 写失败静默
+            assert collector.collect("AI 效率讨论群", "her", "老王", "boom", base_dir=fp) is False
+
+    print("[PASS] 收集通道与自定义落盘目录自测通过")
+
+
+def test_window_no_input_overlap():
+    """验证任何窗口尺寸下，方案 D 歌词条展开都绝不遮挡微信输入框。"""
+    scr = window_track.Rect(0, 0, 1920, 1040)
+
+    # 1. 常规窗口：贴底外侧向下展
+    w_norm = window_track.Rect(300, 120, 1180, 760)
+    lp = window_track.compute_lyrics_placement(w_norm, scr, (280, 60, 870, 520), 42, 160, expanded=True)
+    assert lp.mode == "bottom_out" and lp.y == 766
+
+    # 2. 靠下场景（下方只剩 80px）：收起与展开都稳定在右侧外侧并底沿锚定原地向上展，彻底根除横跳！
+    w_low = window_track.Rect(300, 200, 1180, 960)
+    lp_c = window_track.compute_lyrics_placement(w_low, scr, (280, 60, 870, 600), 42, 160, expanded=False)
+    lp_e = window_track.compute_lyrics_placement(w_low, scr, (280, 60, 870, 600), 42, 160, expanded=True)
+    assert lp_c.mode == "side_right" and lp_e.mode == "side_right"
+    assert lp_c.x == lp_e.x and lp_c.x >= w_low.right
+    assert lp_c.y + 42 == lp_e.y + 160
+
+    # 3. 微信顶天立地最大化：歌词条严格处于输入框分界线 y_in 之上 12px
+    w_max = window_track.Rect(0, 0, 1920, 1040)
+    lp_max = window_track.compute_lyrics_placement(w_max, scr, (320, 60, 1910, 840), 42, 160, expanded=True)
+    assert lp_max.mode == "above_input" and lp_max.y + 160 <= 840 - 12
+
+    print("[PASS] 窗口自适应（绝不遮挡输入框）自测通过")
+
+
+def test_group_noise_and_prompts():
+    """验证群聊噪点过滤与上下文结构。"""
+    for noise in ("👍", "😂👍", "[表情]", "[动画表情]", "哈哈哈哈", "666", "+1", "收到", "嗯", "好的！", "ok", "..."):
+        assert draft.is_group_noise(noise) is True, f"应当判为噪点: {noise!r}"
+    for real in ("真的好东西", "怎么接进日常流程？", "下周三下午三点开会", "底子比他们好的一大堆", "你用哪个模型"):
+        assert draft.is_group_noise(real) is False, f"不应误判为噪点: {real!r}"
+
+    msgs = [("her", "刚把流程跑通了", "阿杰"), ("me", "不错", None), ("her", "真的好东西", "老王")]
+    st = questions.build_state(msgs, "friends", keep=15)
+    assert st["chat"]["participants"] == ["阿杰", "老王"]
+    assert draft.style_sample_count(msgs) == 1
+    assert update._api_url("my-user/my-jev") == "https://api.github.com/repos/my-user/my-jev/releases/latest"
+    print("[PASS] 群聊噪点过滤与语境提示词自测通过")
+
+
+def test_realtime_persona_learning():
+    """复现截图真实场景：AI 建议不合适 → 用户手打「能变现就很不错了」→ 实时写入对比纠偏并注入下一次起草提示词。"""
+    with tempfile.TemporaryDirectory() as tmp:
+        cfg_path = os.path.join(tmp, "config.json")
+        p_path = os.path.join(tmp, "persona.json")
+        with patch.object(settings, "_CONFIG", cfg_path), patch.object(persona, "_PERSONA_PATH", p_path):
+            assert settings.persona_learning() is True
+
+            # 1. 用户弃用 AI 建议，手打「能变现就很不错了」
+            r = persona.record_human_reply(
+                "技术交流群",
+                "能变现就很不错了",
+                last_candidates=["哇塞太厉害了吧！怎么做到的能分享下吗？", "羡慕了，一周1200很稳呀！"],
+                last_her_text="哪有这么稳定的",
+            )
+            assert r["learned_sample"] is True
+            assert r["learned_correction"] is True
+            assert r["kind"] == "rewritten"
+
+            # 再积累 2 条本人自然发言，触发客观口吻画像提炼
+            persona.record_human_reply("技术交流群", "先把重复流程自动化最省事")
+            persona.record_human_reply("其他群", "底子这东西真学不来")
+
+            st = persona.stats()
+            assert st["samples"] == 3 and st["corrections"] == 1
+            assert "很少用感叹号" in st["profile"]
+
+            # 2. 验证下一次起草确实把跨会话样本 + 对比纠偏注入了发给 LLM 的 prompt
+            captured_turns = []
+
+            def fake_chat(_proto, _base, _key, _model, _sys, turns, **_kw):
+                captured_turns.extend(turns)
+                return '["确实能变现就挺强了", "先跑通变现最重要", "稳不稳后面再优化"]'
+
+            with patch.object(draft, "_api_key", return_value="dummy-key"), \
+                 patch.object(draft, "chat", side_effect=fake_chat):
+                cands = draft.draft_candidates(
+                    [("her", "我也刚开始尝试做副业", "阿杰")],
+                    "群友",
+                    extra_samples=persona.get_learned_samples(12),
+                    persona_note=persona.build_prompt_block(),
+                )
+            assert len(cands) == 3
+            prompt = captured_turns[0]
+            assert "能变现就很不错了" in prompt
+            assert "弃用建议" in prompt
+            assert "很少用感叹号" in prompt
+
+            # 3. 支持一键清空
+            persona.clear()
+            assert persona.stats()["samples"] == 0 and persona.stats()["corrections"] == 0
+
+    print("[PASS] 实时口吻学习与对比纠偏闭环自测通过")
+
+
+def test_cli_agents_and_group_bystander():
+    """验证主流大厂 CLI Agent 自动检测、零 API Key 走 CLI 链路以及群聊旁观搭话视角。"""
+    all_st = cli_agents.detect_all()
+    assert len(all_st) == 6
+    ids = {s["id"] for s in all_st}
+    assert {"claude", "codex", "gemini", "qwen", "opencode", "kimi"} == ids
+
+    # 模拟零 API Key 下通过 CLI Agent 完成群聊起草，确认群聊旁观视角提示词生效且不依赖 JEV_API_KEY
+    captured = {}
+
+    def fake_cli_chat(agent_id, system, turns, model=None, timeout=25, thinking=False):
+        captured["agent_id"] = agent_id
+        captured["system"] = system
+        captured["prompt"] = turns[0]
+        captured["thinking"] = thinking
+        return '["卧虎藏龙啊", "做欧美出口比卷1688香多了", "不到3000粉就能接广挺猛的"]'
+
+    group_msgs = [
+        ("her", "算了 扯远了", "群友A"),
+        ("her", "没做 168，太卷了，我做出口的，美国市场", "群友B"),
+        ("her", "@某群友 不到3000的粉丝都有推广，那肯定还不错", "群友A"),
+    ]
+    with patch.object(cli_agents, "chat", side_effect=fake_cli_chat):
+        res = engine.analyze(group_msgs, "群友", cli_agent="codex", use_jev=False, thinking=True)
+    assert captured["agent_id"] == "codex"
+    assert captured["thinking"] is True
+    assert "旁观群友" in captured["prompt"]
+    assert "散了散了" in captured["system"]
+    assert res["candidates"][0] == "卧虎藏龙啊"
+
+    # 校验 Windows 登录终端启动参数绝不拼接多余引号转义，且默认切到临时目录并注入系统代理
+    popens = []
+    popen_kws = []
+
+    def _rec_popen(cmd, **kw):
+        popens.append(cmd)
+        popen_kws.append(kw)
+
+    with patch.object(cli_agents, "resolve_executable", return_value=r"C:\Users\demo\AppData\Roaming\npm\gemini.cmd"), \
+         patch.object(cli_agents.subprocess, "Popen", side_effect=_rec_popen):
+        ok, _ = cli_agents.launch_login_terminal("gemini")
+    assert ok and popens and popens[0][:2] == ["cmd.exe", "/k"]
+    call_idx = popens[0].index("call")
+    assert popens[0][call_idx + 1] == r"C:\Users\demo\AppData\Roaming\npm\gemini.cmd"
+    assert '"' not in popens[0][call_idx + 1]
+    assert popen_kws[0].get("cwd") == tempfile.gettempdir()
+
+    # 校验 Windows 系统代理格式解析与不覆盖已有环境变量
+    assert cli_agents._parse_proxy_server("127.0.0.1:33210") == ("http://127.0.0.1:33210", "http://127.0.0.1:33210")
+    assert cli_agents._parse_proxy_server("http=127.0.0.1:7890;https=127.0.0.1:7891") == (
+        "http://127.0.0.1:7890", "http://127.0.0.1:7891"
+    )
+    with patch.object(cli_agents, "_get_windows_system_proxy", return_value=("http://127.0.0.1:33210", "http://127.0.0.1:33210")):
+        env_injected = cli_agents._env_with_system_proxy({})
+        assert env_injected["HTTP_PROXY"] == "http://127.0.0.1:33210"
+        assert env_injected["HTTPS_PROXY"] == "http://127.0.0.1:33210"
+        env_keep = cli_agents._env_with_system_proxy({"HTTP_PROXY": "http://10.0.0.1:8080", "HTTPS_PROXY": "http://10.0.0.1:8080"})
+        assert env_keep["HTTP_PROXY"] == "http://10.0.0.1:8080"
+
+    # 校验 Gemini 无头调用走 stdin + --skip-trust + 短单行 -p，且对个人 OAuth 停用错误翻译为明确中文提示
+    gemini_calls = []
+
+    def fake_run_cli(cmd, *, stdin_text=None, timeout=25.0, env=None, cwd=None):
+        gemini_calls.append((cmd, stdin_text, cwd))
+        return 1, "", "This client is no longer supported for Gemini Code Assist for individuals."
+
+    with patch.object(cli_agents, "resolve_executable", return_value=r"C:\Users\demo\AppData\Roaming\npm\gemini.cmd"), \
+         patch.object(cli_agents, "_run_cli_process", side_effect=fake_run_cli):
+        try:
+            cli_agents.chat("gemini", "系统规则\n第二行", ["用户问题"], timeout=15)
+            raise AssertionError("应当抛出可读中文提示")
+        except cli_agents.JevError as exc:
+            assert "个人账号 OAuth" in str(exc) and "Codex CLI" in str(exc)
+    assert gemini_calls and "--skip-trust" in gemini_calls[0][0]
+    assert all("\n" not in arg for arg in gemini_calls[0][0])
+    assert "系统规则" in (gemini_calls[0][1] or "")
+
+    # 校验 _run_cli_process 超时立即回收整棵进程树、绝不因管道被孙进程占用而死锁
+    t_start = __import__("time").monotonic()
+    try:
+        cli_agents._run_cli_process(
+            [sys.executable, "-c", "import time; time.sleep(10)"],
+            timeout=0.5,
+        )
+        raise AssertionError("应当超时")
+    except cli_agents.subprocess.TimeoutExpired:
+        elapsed = __import__("time").monotonic() - t_start
+        assert elapsed < 4.5, f"超时回收耗时过长: {elapsed:.2f}s"
+
+    print("[PASS] CLI Agent 检测、代理注入、进程树防死锁与群聊旁观视角自测通过")
+
+
+def test_qt_ui_v2_smoke():
+    """验证后台常驻、原生 Windows 设置页标题栏、导航点击切换、流线侧耳与待发保护。"""
+    import ctypes
+    from PySide6.QtCore import Qt
+    from PySide6.QtTest import QTest
+    from app.overlay import Overlay
+
+    # 校验 64 位 Win32 句柄签名已正确声明
+    assert window_track.u32.GetWindow.restype is ctypes.c_void_p
+    assert window_track.u32.SetWindowPos.argtypes is not None
+
+    with tempfile.TemporaryDirectory() as tmp:
+        cfg_path = os.path.join(tmp, "config.json")
+        with patch.object(settings, "_CONFIG", cfg_path):
+            filled = []
+            refreshed = []
+            ov = Overlay(on_fill=filled.append, on_manual_refresh=refreshed.append)
+            try:
+                # 1. 后台静默运行：不随最后窗口关闭退出；关闭设置窗只隐藏；挂件不强制 TOPMOST
+                assert ov.app.quitOnLastWindowClosed() is False
+                assert not (ov.glow.windowFlags() & ov.rail.windowFlags() & Qt.WindowStaysOnTopHint)
+
+                # 2. 设置页必须使用原生 Windows 标题栏与系统按钮（无红黄绿交通灯、无 FramelessWindowHint）
+                sw = ov.settings_win
+                flags = sw.windowFlags()
+                assert not (flags & Qt.FramelessWindowHint)
+                assert bool(flags & Qt.WindowTitleHint)
+                assert bool(flags & Qt.WindowMinimizeButtonHint)
+                assert bool(flags & Qt.WindowCloseButtonHint)
+                assert not sw.testAttribute(Qt.WA_TranslucentBackground)
+                assert not hasattr(sw, "traffic")
+
+                ov.open_settings()
+                ov.app.processEvents()
+                assert sw.isVisible()
+                assert sw.width() >= 800
+                assert sw.stack.count() == 4
+
+                # 3. 逐一真实点击左侧 4 个导航按钮，验证全部流畅切换
+                expected_titles = ("同步与记录", "回复偏好", "模型与 Agent", "外观与更新")
+                for idx in (1, 2, 3, 0):
+                    QTest.mouseClick(sw._nav_items[idx], Qt.LeftButton)
+                    ov.app.processEvents()
+                    assert sw.stack.currentIndex() == idx
+                    assert sw.pageTitle.text() == expected_titles[idx]
+                    assert sw._nav_items[idx].isChecked() is True
+
+                # 3b. 验证「模型与 Agent」二选一手风琴切换 + 深度思考在大框内两卡之外 + 独立 Jev 开关
+                QTest.mouseClick(sw._nav_items[2], Qt.LeftButton)
+                ov.app.processEvents()
+                assert sw.sharedThinkCard.parent() is sw.engineOuterGroup
+                assert sw.thinkingSwitch.parent() is sw.sharedThinkCard
+                sw._switch_conn_mode("cli", user_action=False)
+                assert sw.cliAccBody.isVisible() and not sw.apiAccBody.isVisible()
+                assert sw.sharedThinkCard.isVisible()
+                assert sw.cliBadgeLbl.text() == "● 运行中" and sw.apiBadgeLbl.text() == "未启用"
+                sw._switch_conn_mode("api", user_action=False)
+                assert sw.apiAccBody.isVisible() and not sw.cliAccBody.isVisible()
+                assert sw.sharedThinkCard.isVisible()
+                assert sw.apiBadgeLbl.text() == "● 运行中" and sw.cliBadgeLbl.text() == "未启用"
+                sw.jevEnableSwitch.setChecked(True)
+                ov.app.processEvents()
+                assert sw.jevDetailWrap.isVisible() and sw.jevStateChip.text() == "● 已开启"
+                sw.jevEnableSwitch.setChecked(False)
+                ov.app.processEvents()
+                assert not sw.jevDetailWrap.isVisible() and sw.jevStateChip.text() == "已关闭"
+
+                # 3c. 验证「跟随聊天窗」主题自动切换 + 挂耳文字固定为「伴聊」「同步」
+                ov.set_theme("auto")
+                assert settings.theme() == "auto" and sw.autoCard.isChecked()
+                ov.set_host_theme("dark")
+                assert ov._theme == "dark" and sw._theme == "dark"
+                ov.set_host_theme("light")
+                assert ov._theme == "light" and sw._theme == "light"
+                ov.set_capture(False)
+                assert ov.rail.chatBtn._text == "伴聊" and ov.rail.chatBtn._muted is True
+                assert ov.rail.syncBtn._text == "同步" and ov.rail.syncBtn._muted is True
+                ov.set_capture(True)
+
+                # 3d. 验证关闭线框时连挂耳与建议条的蓝紫框同步关闭
+                settings.save(glow_border_on=False)
+                ov._refresh_glow_visibility()
+                assert ov.rail._glow_enabled is False and ov.lyrics._glow_enabled is False
+                settings.save(glow_border_on=True)
+                ov._refresh_glow_visibility()
+                assert ov.rail._glow_enabled is True and ov.lyrics._glow_enabled is True
+
+                sw.close()
+                assert not sw.isVisible()
+
+                # 2. 流线侧耳展开/折叠尺寸（已去掉外观快切按钮并收窄至 44px）
+                ov.set_chat("AI 效率讨论群")
+                assert not hasattr(ov.rail, "themeMini")
+                assert ov.rail.width() == 44
+                ov.rail.set_collapsed(True)
+                assert ov.rail.width() == 16
+                ov.rail.set_collapsed(False)
+                assert ov.rail.width() == 44
+
+                # 3. 展示建议 + 待发保护软刷新 + 思考态必须立刻清除旧展开区且收缩高度无空白
+                sample_result = {
+                    "candidates": ["西餐厅在哪啊 这周末正好路过可以顺便去尝尝", "20多个宠物这成本不小吧 你场地多大", "清你这21个猫是真的养在家里吗 不敢想那个味道"],
+                    "best_index": 0,
+                    "scores": [0.70, 0.21, 0.09],
+                    "answers": {
+                        "best_action": {"choice": "acknowledge"},
+                        "true_intent": {"choice": "casual_chat"},
+                        "danger_level": {"score": 0},
+                    },
+                }
+                ov.show(sample_result)
+                assert ov.has_active_suggestions() is True
+                assert ov.lyrics.height() <= 72  # 收起态绝不留 160px 大空白！
+                ov.lyrics.set_expanded(True)
+                assert ov.lyrics._expanded is True
+                assert 110 <= ov.lyrics.height() <= 180
+
+                # 群聊待发保护：新消息亮刷新按钮，不冲掉已有文案
+                ov.set_pending_refresh(True)
+                assert ov.lyrics.expRefreshBtn.isVisible()
+                ov.lyrics.expRefreshBtn.click()
+                assert refreshed == ["AI 效率讨论群"]
+
+                # 进入思考态：旧展开区必须立即隐藏、高度缩回单行且禁止悬停展开
+                ov.set_busy(True)
+                assert ov.lyrics._loading is True
+                assert ov.lyrics._expanded is False
+                assert ov.lyrics.height() <= 56
+                assert not ov.lyrics.extraBox.isVisible()
+                ov.lyrics._try_hover_expand()
+                assert ov.lyrics._expanded is False
+
+                # 4. 按会话记住伴聊开/关 + 关闭后底部提示条和重唤微标必须立刻隐藏且不再弹出
+                ov.set_chat("项目施工群")
+                ov.show(sample_result)
+                assert ov.lyrics.isVisible() and ov.rail.chatBtn._active is True
+                # 点击挂耳「伴聊」关闭当前会话伴聊
+                ov._toggle_chat_companion_from_rail()
+                assert settings.is_chat_reply_muted("项目施工群") is True
+                assert not ov.lyrics.isVisible()
+                assert not ov.rail.recallBtn.isVisible()
+                assert ov.rail.chatBtn._muted is True and ov.rail.chatBtn._active is False
+                # 关闭态下即使收到 show / set_busy 也绝不弹出底部提示条
+                ov.show(sample_result)
+                assert not ov.lyrics.isVisible()
+                ov.set_busy(True)
+                assert not ov.lyrics.isVisible()
+                # 切换到另一个开启伴聊的会话：自动亮起并正常出建议
+                ov.set_chat("业主交流群")
+                assert ov.rail.chatBtn._active is True and ov.rail.chatBtn._muted is False
+                ov.show(sample_result)
+                assert ov.lyrics.isVisible()
+                # 再切回「项目施工群」：自动记住上次的关闭状态并立刻隐藏底部提示条
+                ov.set_chat("项目施工群")
+                assert ov.rail.chatBtn._muted is True and ov.rail.chatBtn._active is False
+                assert not ov.lyrics.isVisible()
+                # 全局暂停采集时同样必须立刻隐藏底部提示条
+                ov.set_chat("业主交流群")
+                ov.show(sample_result)
+                assert ov.lyrics.isVisible()
+                ov.set_capture(False)
+                assert not ov.lyrics.isVisible()
+            finally:
+                if ov.tray is not None:
+                    ov.tray.hide()
+                ov.glow.close()
+                ov.rail.close()
+                ov.lyrics.close()
+                ov.settings_win.close()
+
+    print("[PASS] Qt UI v2（流线侧耳 + 蓝紫细框 + 后台托盘 + 横向设置页）自测通过")
+
+
+def test_single_instance_guard():
+    """验证单实例互斥锁：同一时刻只允许一个实例运行，并能正确识别已有实例。"""
+    with tempfile.TemporaryDirectory() as tmp:
+        pid_file = os.path.join(tmp, "test_jev.pid")
+        test_mutex = "Local\\JevChatCompanion_UnitTest_Mutex"
+        with patch.object(single_instance, "_PID_FILE", pid_file), \
+             patch.object(single_instance, "_MUTEX_NAME", test_mutex), \
+             patch.object(single_instance, "_find_existing_jev_pids", return_value=set()):
+            assert single_instance.acquire_single_instance(replace_existing=False) is True
+            assert os.path.isfile(pid_file)
+            # 同一互斥体再次以非替换模式申请必须返回 False
+            old_h = single_instance._mutex_handle
+            single_instance._mutex_handle = None
+            assert single_instance.acquire_single_instance(replace_existing=False) is False
+            single_instance._mutex_handle = old_h
+            single_instance.release_single_instance()
+            assert not os.path.exists(pid_file)
+    print("[PASS] Windows 单实例互斥锁自测通过")
+
+
+if __name__ == "__main__":
+    test_collector_and_custom_dir()
+    test_window_no_input_overlap()
+    test_group_noise_and_prompts()
+    test_realtime_persona_learning()
+    test_cli_agents_and_group_bystander()
+    test_single_instance_guard()
+    test_qt_ui_v2_smoke()
+    print("=== 全部自测项通过 ===")

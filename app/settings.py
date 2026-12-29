@@ -18,9 +18,12 @@ _ROOT = (os.path.dirname(sys.executable) if getattr(sys, "frozen", False)
          else os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 _CONFIG = os.path.join(_ROOT, "config.json")
 _DEFAULT_RELATIONSHIP = "romantic partners"
-_DEFAULT_CONTEXT = 10
+_DEFAULT_CONTEXT = 15  # 群聊语境需要略宽的上下文窗口（3~30）
 _DEFAULT_JEV = "openrouter"
 _DEFAULT_DRAFT = "deepseek"
+_DEFAULT_THEME = "light"
+_DEFAULT_UPDATE_REPO = "c-mikey/chat-companion-windows"
+_DEFAULT_COLLECTED_DIR = os.path.join(os.path.expanduser("~"), "JevChat-collected")
 
 
 def _read(name: str, default=None):
@@ -32,8 +35,24 @@ def _read(name: str, default=None):
         return default
     return default if value is None else value
 
+
+def _read_str_list(name: str) -> list[str]:
+    raw = _read(name, [])
+    if not isinstance(raw, list):
+        return []
+    seen: set[str] = set()
+    out: list[str] = []
+    for item in raw:
+        s = str(item or "").strip()
+        if s and s not in seen:
+            seen.add(s)
+            out.append(s)
+    return out
+
+
 def relationship() -> str:
     return str(_read("relationship") or _DEFAULT_RELATIONSHIP)
+
 
 def context() -> int:
     """参考上下文条数：起草和判断各看最近多少条消息。3~30，缺失/脏数据一律退默认值。"""
@@ -43,54 +62,189 @@ def context() -> int:
         return _DEFAULT_CONTEXT
     return max(3, min(30, n))
 
+
 def style() -> str:
     """用户自己描述的说话风格（可选，自由文本），只喂给起草模型。默认空 = 只照着最近的消息模仿。"""
     return str(_read("style") or "")
 
+
 def language() -> str:
     """配置中选择的界面语言；启动环境变量的覆盖由 i18n 处理。"""
     return str(_read("lang") or "zh").strip().lower()
+
+
+def theme() -> str:
+    """外观主题：light（浅色）、dark（深色）或 auto（跟随聊天窗底色自动切换）。"""
+    v = str(_read("theme") or _DEFAULT_THEME).strip().lower()
+    return v if v in ("light", "dark", "auto") else _DEFAULT_THEME
+
+
+def set_theme(mode: str) -> None:
+    m = str(mode or "").strip().lower()
+    mode = m if m in ("light", "dark", "auto") else _DEFAULT_THEME
+    save(theme_text=mode)
+
+
+def default_collected_dir() -> str:
+    return _DEFAULT_COLLECTED_DIR
+
+
+def collected_dir() -> str:
+    """MIBO 收集落盘目录（支持自定义，留空回退 %USERPROFILE%\\JevChat-collected）。"""
+    raw = str(_read("collected_dir") or "").strip()
+    return raw or _DEFAULT_COLLECTED_DIR
+
+
+def glow_border() -> bool:
+    """是否在微信窗口外缘绘制 1.5px 蓝紫渐变细框（默认开）。"""
+    return bool(_read("glow_border", True))
+
+
+def group_noise_filter() -> bool:
+    """群聊噪点过滤：纯表情/单字/笑声等不冲掉已有合理建议（但照常同步给 MIBO）。默认开。"""
+    return bool(_read("group_noise_filter", True))
+
+
+def protect_pending_reply() -> bool:
+    """待发保护：群聊已有合理建议正在展示时，新消息只提示刷新而不粗暴冲掉当前文案。默认开。"""
+    return bool(_read("protect_pending_reply", True))
+
+
+def persona_learning() -> bool:
+    """实时口吻学习：未采纳建议时根据用户人工手打回复自动积累纠偏样本与画像。默认开。"""
+    return bool(_read("persona_learning", True))
+
+
+def connection_mode() -> str:
+    """模型连接方式：'api'（API Key 直连）或 'cli'（主流大厂 CLI Agent 免 Key）。"""
+    v = str(_read("connection_mode") or "api").strip().lower()
+    return v if v in ("api", "cli") else "api"
+
+
+def cli_agent() -> str:
+    """当前选中的 CLI Agent id（如 'codex' / 'claude' / 'gemini' / 'qwen' / 'opencode' / 'kimi'）。"""
+    return str(_read("cli_agent") or "").strip().lower()
+
+
+def cli_model() -> str:
+    """CLI Agent 可选自定义模型覆盖，留空使用该 CLI 默认模型。"""
+    return str(_read("cli_model") or "").strip()
+
+
+def use_jev() -> bool:
+    """是否启用独立的「判断 · Jev（可选）」情感判断与打分排序（API 与 CLI 模式均可自由开关）。"""
+    v = _read("use_jev")
+    if v is not None:
+        return bool(v)
+    return connection_mode() == "api" and has_jev_key()
+
+
+def sync_chats() -> list[str]:
+    """开启了「同步给 MIBO」的会话名列表。"""
+    return _read_str_list("sync_chats")
+
+
+def is_chat_synced(chat_name: str) -> bool:
+    title = str(chat_name or "").strip()
+    return bool(title) and title in sync_chats()
+
+
+def set_chat_synced(chat_name: str, on: bool) -> list[str]:
+    """即时开/关某个会话的 MIBO 落盘同步，并立即写回 config.json。"""
+    title = str(chat_name or "").strip()
+    cur = sync_chats()
+    if not title:
+        return cur
+    if on and title not in cur:
+        cur.append(title)
+    elif not on and title in cur:
+        cur.remove(title)
+    save(sync_chats_list=cur)
+    return cur
+
+
+def muted_reply_chats() -> list[str]:
+    """开启了「静默免打扰（不出回复建议，仅可配合同步落盘）」的会话名列表。"""
+    return _read_str_list("muted_reply_chats")
+
+
+def is_chat_reply_muted(chat_name: str) -> bool:
+    title = str(chat_name or "").strip()
+    return bool(title) and title in muted_reply_chats()
+
+
+def set_chat_reply_muted(chat_name: str, muted: bool) -> list[str]:
+    """即时开/关某个会话的回复建议静音状态，并立即写回 config.json。"""
+    title = str(chat_name or "").strip()
+    cur = muted_reply_chats()
+    if not title:
+        return cur
+    if muted and title not in cur:
+        cur.append(title)
+    elif not muted and title in cur:
+        cur.remove(title)
+    save(muted_reply_chats_list=cur)
+    return cur
+
 
 def jev_provider() -> str:
     """判断模型走哪家：openrouter（默认）或 typesafe 直连。"""
     v = _read("jev_provider")
     return v if v in JEV_PROVIDERS else _DEFAULT_JEV
 
+
 def jev_model() -> str:
     """判断模型 id；空 = 用该来源的默认模型。"""
     return str(_read("jev_model") or "") or JEV_PROVIDERS[jev_provider()].default
+
 
 def draft_provider() -> str:
     """起草走哪家（见 core/providers.DRAFT_PROVIDERS）。老配置里的 openrouter/deepseek 照样认。"""
     v = _read("draft_provider")
     return v if v in DRAFT_PROVIDERS else _DEFAULT_DRAFT
 
+
 def draft_provider_name() -> str:
     return DRAFT_PROVIDERS[draft_provider()].name
+
 
 def draft_model() -> str:
     """起草模型 id；空 = 用该来源的默认模型（有的来源没有默认，那就得自己选）。"""
     return str(_read("draft_model") or "") or DRAFT_PROVIDERS[draft_provider()].default
 
+
 def draft_base_url() -> str:
     """自定义来源的 Base URL；其余来源用表里的，这里返回空。"""
     return str(_read("draft_base_url") or "") if draft_provider() in CUSTOM else ""
+
 
 def reply_target() -> bool:
     """群聊指定回复对象：开了才在界面上选回复给谁、才把对象喂给模型。默认关。"""
     return bool(_read("reply_target", False))
 
+
 def thinking() -> bool:
     """起草时是否开思考模式：慢且贵，默认关。只有 DeepSeek / OpenRouter / Anthropic / Gemini 吃它。"""
     return bool(_read("thinking", False))
+
 
 def check_update() -> bool:
     """启动时要不要去 GitHub 查一次最新版本号：默认开，只出这一次网，设置里能关。"""
     return bool(_read("check_update", True))
 
+
+def update_repo() -> str:
+    """检查更新的 GitHub 仓库（owner/repo），便于二次开发后指向自己的开源仓库。"""
+    raw = _read("update_repo")
+    if raw is None:
+        return _DEFAULT_UPDATE_REPO
+    return str(raw).strip()
+
+
 def debug_view() -> bool:
     """调试视图：另开一个窗口实时画识别框。默认关，开了子进程才往队列里送帧。"""
     return bool(_read("debug_view", False))
+
 
 def _read_env(env_name: str) -> str:
     """进程环境优先；没有就读注册表并带进进程环境，之后 core/ 里按 os.environ 读就有了。"""
@@ -107,9 +261,11 @@ def _read_env(env_name: str) -> str:
             os.environ[env_name] = v
     return v
 
+
 def _get_key(env_name: str) -> str:
     """两把 key 之一。新名字空着就退回老版本按来源存的变量（下次保存会抄进新名字）。"""
     return _read_env(env_name) or _read_env(LEGACY[env_name])
+
 
 def _set_key(env_name: str, value: str) -> None:
     """只写进程环境 + HKCU\\Environment，不写任何文件。"""
@@ -135,21 +291,27 @@ def _notify_env() -> None:
     except Exception:
         pass
 
+
 def jev_key() -> str:
     """判断那把 key，两家来源共用。"""
     return _get_key(JEV_ENV)
 
+
 def has_jev_key() -> bool:
     return bool(jev_key())
+
 
 def llm_key() -> str:
     """起草那把 key，所有语言模型来源共用。"""
     return _get_key(LLM_ENV)
 
+
 def has_llm_key() -> bool:
     return bool(llm_key())
 
+
 has_key = has_jev_key  # 旧名字：界面上「配没配好」问的就是判断模型这把 key
+
 
 def save(relationship_text: str | None = None, context_n: int | None = None, *,
          jev_provider_text: str | None = None, jev_key_text: str | None = None,
@@ -158,7 +320,19 @@ def save(relationship_text: str | None = None, context_n: int | None = None, *,
          draft_base_url_text: str | None = None, reply_target_on: bool | None = None,
          style_text: str | None = None, thinking_on: bool | None = None,
          check_update_on: bool | None = None, debug_view_on: bool | None = None,
-         lang_text: str | None = None) -> None:
+         lang_text: str | None = None, theme_text: str | None = None,
+         sync_chats_list: list[str] | None = None,
+         muted_reply_chats_list: list[str] | None = None,
+         update_repo_text: str | None = None,
+         collected_dir_text: str | None = None,
+         glow_border_on: bool | None = None,
+         group_noise_filter_on: bool | None = None,
+         protect_pending_reply_on: bool | None = None,
+         persona_learning_on: bool | None = None,
+         connection_mode_text: str | None = None,
+         cli_agent_text: str | None = None,
+         cli_model_text: str | None = None,
+         use_jev_on: bool | None = None) -> None:
     """每个参数为空/None = 保留当前值。两把 key 写进程环境 + HKCU\\Environment，不写任何文件。"""
     jev = jev_provider_text if jev_provider_text in JEV_PROVIDERS else jev_provider()
     draft = draft_provider_text if draft_provider_text in DRAFT_PROVIDERS else draft_provider()
@@ -175,10 +349,29 @@ def save(relationship_text: str | None = None, context_n: int | None = None, *,
     # 空串 = 清掉，None = 原样留着（读原始字段，别读补过默认值的那个）
     keep = lambda new, name: str(_read(name) or "") if new is None else str(new).strip()
     flag = lambda new, now: now() if new is None else bool(new)
+
+    def _clean_list(items: list[str]) -> list[str]:
+        seen: set[str] = set()
+        res: list[str] = []
+        for x in items:
+            s = str(x or "").strip()
+            if s and s not in seen:
+                seen.add(s)
+                res.append(s)
+        return res
+
     # 整个 dict 必须在 open(..., "w") **之前**拼好：open 一上来就把文件截断，
     # 之后再 _read() 读到的是空文件，None 那几项就不是「保留」而是被清空了。
+    raw_theme = str(theme_text).strip().lower() if theme_text is not None else ""
+    theme_val = theme() if theme_text is None else (raw_theme if raw_theme in ("light", "dark", "auto") else "light")
+    mode_val = connection_mode() if connection_mode_text is None else ("cli" if str(connection_mode_text).strip().lower() == "cli" else "api")
+    repo_val = update_repo() if update_repo_text is None else str(update_repo_text).strip()
+    cdir_val = str(_read("collected_dir") or "").strip() if collected_dir_text is None else str(collected_dir_text).strip()
+    synced = sync_chats() if sync_chats_list is None else _clean_list(sync_chats_list)
+    muted = muted_reply_chats() if muted_reply_chats_list is None else _clean_list(muted_reply_chats_list)
+
     data = {
-        # 关系为空 = 只改别的开关（调试视图那种单项保存），别把它写没了
+        # 关系为空 = 只改别的开关（调试视图/同步开关那种单项保存），别把它写没了
         "relationship": relationship_text or relationship(), "context": n,
         "style": keep(style_text, "style"),
         "jev_provider": jev, "jev_model": keep(jev_model_text, "jev_model"),
@@ -187,10 +380,23 @@ def save(relationship_text: str | None = None, context_n: int | None = None, *,
         "reply_target": flag(reply_target_on, reply_target),
         "thinking": flag(thinking_on, thinking),
         "check_update": flag(check_update_on, check_update),
+        "update_repo": repo_val,
+        "collected_dir": cdir_val,
+        "glow_border": flag(glow_border_on, glow_border),
+        "group_noise_filter": flag(group_noise_filter_on, group_noise_filter),
+        "protect_pending_reply": flag(protect_pending_reply_on, protect_pending_reply),
+        "persona_learning": flag(persona_learning_on, persona_learning),
+        "connection_mode": mode_val,
+        "cli_agent": keep(cli_agent_text, "cli_agent"),
+        "cli_model": keep(cli_model_text, "cli_model"),
+        "use_jev": flag(use_jev_on, use_jev),
         "debug_view": flag(debug_view_on, debug_view),
+        "theme": theme_val,
+        "sync_chats": synced,
+        "muted_reply_chats": muted,
     }
     lang = _read("lang") if lang_text is None else lang_text.strip().lower()
     if lang is not None:
         data["lang"] = lang
     with open(_CONFIG, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False)
+        json.dump(data, f, ensure_ascii=False, indent=2)

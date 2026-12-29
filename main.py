@@ -1,43 +1,55 @@
 # -*- coding: utf-8 -*-
-"""父进程：只管界面。截图 + OCR 在 app/worker.py 的子进程里跑，队列里收新消息 →
-冒出新的对方消息才调 engine → 悬浮窗给 3 条候选 → 人点「填入」。发送永远手动。静默期零调用。
-上下文、结果、聊天记录都按会话名（子进程 OCR 头部标题得来）分开存，切会话不串味。
+"""父进程：只管界面、旁路收集与群聊降噪调度。截图 + OCR 在 app/worker.py 的子进程里跑。
 
-    pip install rapidocr-onnxruntime numpy windows-capture PySide6-Fluent-Widgets
-两个模型（判断 Jev / 起草语言模型）的来源和 key 在独立设置页填写，不用改代码。IDE 里直接 Run。
+队列里收新消息 →
+① 若当前会话开启「同步」，全量旁路落盘至自定义/默认目录的 <会话名>.jsonl（供 MIBO 读取，绝不丢噪点）；
+② 若未对该会话静音回复建议且冒出新的对方消息：
+   - 群聊启用三道护栏：噪点过滤 → 1.4s 防抖合并 → 待发建议软刷新保护（不粗暴冲掉眼前合理文案）；
+③ 方案 D 歌词条给出 3 条候选 → 点一下填入，发送永远手动，静默期零调用。
 """
 import ctypes
 import multiprocessing
 import queue
 import threading
+import time
 import traceback
 from collections import deque
 
-from app import settings, update, worker
+from app import collector, persona, settings, single_instance, update, worker
 from app.capture import find_chat_hwnd
 from app.fill import fill
+from app.i18n import T
 from app.overlay import Overlay
 from app.version import VERSION
+from core import cli_agents
+from core.draft import is_group_noise, style_sample_count
 from core.engine import analyze
-from app.i18n import T
 
-# {会话名: {history, result, rev, target, senders}}：每个会话各自的上下文、上次结果和版本号，互不串味
-# history 里是 [(who, text, name)]，engine 只认 her/me，name 是群里的发言人（单聊/自己说的是 None）；
-# 只是缓冲区，实际喂模型几条由设置里的「参考上下文」决定
-# senders：这个群里发过言的人，去重、最近的排最前；target：用户挑的回复对象（None = 跟着最近那个走）
+_GROUP_DEBOUNCE_SEC = 0.55
+_BUSY_WATCHDOG_SEC = 65.0
+
+# {会话名: {history, result, rev, target, senders}}
 chats = {}
-state = {"area": None, "busy": False, "rerun": None, "hwnd": None, "chat": ""}
+state = {
+    "area": None,
+    "busy": False,
+    "busy_since": 0.0,
+    "job_id": 0,
+    "rerun": None,
+    "hwnd": None,
+    "chat": "",
+    "debounce": {},  # {title: (due_monotonic, rev)}
+}
 results = queue.Queue()
-update_result = queue.Queue()  # 独立小队列，别跟 results 的 (kind, r, title, revision) 形状搅在一起
+update_result = queue.Queue()
 
 
 def chat_of(title):
     return chats.setdefault(title, {"history": deque(maxlen=60), "result": None, "rev": 0,
-                                    "target": None, "senders": []})
+                                    "target": None, "senders": [], "last_filled": None})
 
 
 def target_of(title):
-    """这个会话现在的回复对象：用户挑过且人还在就用它，否则用最近说话的那个；单聊没有发言人 → None。"""
     chat = chat_of(title)
     if chat["target"] in chat["senders"]:
         return chat["target"]
@@ -45,19 +57,21 @@ def target_of(title):
 
 
 def fill_reply(text):
-    if state["hwnd"] is None:  # 子进程重开过，hwnd 可能换了，用最新的
+    if state["hwnd"] is None:
         raise RuntimeError(T("未找到聊天窗口，请确认已经打开"))
     if state["area"] is None:
         raise RuntimeError(T("输入区域尚不可用，请确认聊天窗口可见（不要最小化）"))
     if settings.reply_target() and ov.at_prefix_enabled():
-        target = target_of(ov.current_chat())  # 填进去的是界面上正看着的那个会话的对象
+        target = target_of(ov.current_chat())
         if target:
-            text = f"@{target} " + text  # 纯文本，微信不认成真正的 @，只是让群里看得出在跟谁说
+            text = f"@{target} " + text
+    cur_chat = ov.current_chat()
+    if cur_chat:
+        chat_of(cur_chat)["last_filled"] = text
     fill(state["hwnd"], state["area"], text)
 
 
 def spawn_worker():
-    """开一个采集子进程，它跟着 capture_on 走：置位=采集，清掉=暂停。"""
     p = multiprocessing.Process(target=worker.run,
                                 args=(q, state["hwnd"], capture_on, debug_on, state.get("app")),
                                 daemon=True)
@@ -66,7 +80,6 @@ def spawn_worker():
 
 
 def set_debug(on):
-    """调试视图开关：开 → 开窗 + 置位（子进程这才开始送帧，一帧 2~3MB）；关 → 清掉 + 收窗。"""
     global dbg
     if not on:
         debug_on.clear()
@@ -82,75 +95,141 @@ def set_debug(on):
 
 
 def on_debug_closed():
-    """用户直接关了调试窗 = 把开关也关了，否则设置页显示开着但没窗。"""
     debug_on.clear()
     ov.set_debug_switch(False)
     settings.save(debug_view_on=False)
 
 
 def on_language_changed():
-    """主界面切换语言后，同步刷新已经打开过的调试窗。"""
     if dbg is not None:
         dbg.retranslate()
 
 
 def on_toggle_capture(on):
-    """标题栏开关。启动时没找到微信就没有子进程，这会儿再找一次，找到了才真开得起来。"""
     global child
     if not on:
         capture_on.clear()
+        state["debounce"].clear()
+        state["rerun"] = None
         return
     if child is None:
         try:
             state["hwnd"], found = find_chat_hwnd()
             state["app"] = found.key
+            ov.set_host_hwnd(state["hwnd"])
         except RuntimeError:
-            ov.set_capture(False, "未找到聊天窗口，打开后再开启采集")
+            ov.set_capture(False, "未找到聊天窗口，打开后再开启伴聊")
             return
         child = spawn_worker()
     capture_on.set()
 
 
-def analyze_bg(msgs, title, revision, reply_to=None):
-    """后台线程只跑网络调用，结果丢队列；UI 只在主线程的 tick 里动（Qt 不能跨线程碰）。"""
+def on_toggle_reply_mute(title, muted):
+    """按会话记住伴聊开/关：关闭时立刻作废待发防抖与在途请求并隐藏底部提示；开启时即时恢复或触发起草。"""
+    if not title:
+        return
+    chat = chat_of(title)
+    if muted:
+        state["debounce"].pop(title, None)
+        if state["rerun"] and state["rerun"][0] == title:
+            state["rerun"] = None
+        chat["rev"] += 1
+        chat["result"] = None
+        if title == ov.current_chat():
+            ov.set_pending_refresh(False)
+            ov.set_busy(False)
+        return
+
+    # 重新开启该会话伴聊：优先展示未过时的缓存建议；否则若最新一条是对方消息，立刻起草
+    if chat.get("result"):
+        if title == ov.current_chat():
+            ov.show(chat["result"])
+        return
+    msgs = list(chat["history"])
+    if msgs and msgs[-1][0] == "her" and capture_on.is_set():
+        chat["rev"] += 1
+        if state["busy"]:
+            state["rerun"] = (title, msgs)
+            if title == ov.current_chat():
+                ov.set_busy(True)
+        else:
+            start_analyze(title, msgs)
+
+
+def analyze_bg(msgs, title, revision, job_id, reply_to=None):
+    def _on_partial(partial_r):
+        results.put(("partial", partial_r, title, revision, job_id))
+
+    use_cli = settings.connection_mode() == "cli"
+    cli_id = settings.cli_agent() if use_cli else None
     try:
         results.put(("ok", analyze(msgs, settings.relationship(), context=settings.context(),
-                                   model=settings.draft_model() or None,
+                                   model=(settings.cli_model() if use_cli else settings.draft_model()) or None,
                                    provider=settings.draft_provider(),
                                    base_url=settings.draft_base_url() or None,
                                    reply_to=reply_to, style=settings.style(),
                                    thinking=settings.thinking(),
                                    jev_provider=settings.jev_provider(),
-                                   jev_model=settings.jev_model() or None),
-                     title, revision))
+                                   jev_model=settings.jev_model() or None,
+                                   extra_samples=persona.get_learned_samples(12),
+                                   persona_note=persona.build_prompt_block(),
+                                   on_partial=_on_partial,
+                                   cli_agent=cli_id,
+                                   use_jev=settings.use_jev() and settings.has_jev_key()),
+                     title, revision, job_id))
     except Exception as e:
-        results.put(("err", f"{T('分析失败: ')}{e}", title, revision))
+        results.put(("err", f"{T('分析失败: ')}{e}", title, revision, job_id))
 
 
 def check_update_bg():
-    """启动时后台查一次新版本，跟 analyze_bg 一个套路：网络调用在线程里，UI 只在 tick() 里动。"""
-    r = update.check_latest(VERSION)
+    r = update.check_latest(VERSION, repo=settings.update_repo())
     if r:
         update_result.put(r)
 
 
 def start_analyze(title, msgs):
-    if not settings.has_jev_key():
-        ov.set_status("请先在设置中配置模型", "warning")
+    if settings.is_chat_reply_muted(title):
         return
-    if not settings.has_llm_key():
-        ov.set_status(lambda name=settings.draft_provider_name():
-                      f"{T('起草来源 ')}{name}{T(' 没填密钥，去设置里补上')}", "warning")
-        return
+    if settings.connection_mode() == "cli":
+        aid = settings.cli_agent() or cli_agents.find_best_ready_agent()
+        if not aid:
+            ov.set_status("未检测到可用 CLI Agent，请在设置页安装或切回 API Key", "warning")
+            return
+        if not settings.cli_agent():
+            settings.save(cli_agent_text=aid)
+    else:
+        if not settings.has_llm_key():
+            ov.set_status(lambda name=settings.draft_provider_name():
+                          f"{T('起草来源 ')}{name}{T(' 没填密钥，去设置里补上')}", "warning")
+            return
+    state["debounce"].pop(title, None)
+    ov.set_pending_refresh(False)
+    state["job_id"] += 1
+    job_id = state["job_id"]
     state["busy"] = True
+    state["busy_since"] = time.monotonic()
     ov.set_busy(True)
-    reply_to = target_of(title) if settings.reply_target() else None  # 开关关着就是今天的行为
-    threading.Thread(target=analyze_bg, args=(msgs, title, chat_of(title)["rev"], reply_to),
+    reply_to = target_of(title) if settings.reply_target() else None
+    threading.Thread(target=analyze_bg, args=(msgs, title, chat_of(title)["rev"], job_id, reply_to),
                      daemon=True).start()
 
 
+def on_manual_refresh(title):
+    """用户主动点击「有新消息 · 刷新」时，立刻按该会话最新上下文重算。"""
+    if not title:
+        return
+    chat = chat_of(title)
+    msgs = list(chat["history"])
+    if not any(m[0] == "her" for m in msgs):
+        return
+    if state["busy"]:
+        state["rerun"] = (title, msgs)
+        ov.set_busy(True)
+    else:
+        start_analyze(title, msgs)
+
+
 def on_target_change(title, name):
-    """用户挑了回复对象：记下来，这个会话里有对方的话就照新对象重跑一次。"""
     chat = chat_of(title)
     chat["target"] = name
     msgs = list(chat["history"])
@@ -163,6 +242,27 @@ def on_target_change(title, name):
         start_analyze(title, msgs)
 
 
+def _flush_debounced():
+    """检查群聊防抖合并窗是否到期，到期再发起分析。"""
+    if not state["debounce"]:
+        return
+    now = time.monotonic()
+    due_titles = [t for t, (due, _) in state["debounce"].items() if now >= due]
+    for title in due_titles:
+        _, rev = state["debounce"].pop(title, (0, -1))
+        chat = chat_of(title)
+        if rev != chat["rev"] or settings.is_chat_reply_muted(title):
+            continue
+        msgs = list(chat["history"])
+        if not msgs or msgs[-1][0] != "her":
+            continue
+        if state["busy"]:
+            state["rerun"] = (title, msgs)
+            ov.set_busy(True)
+        else:
+            start_analyze(title, msgs)
+
+
 def drain():
     """把子进程队列里攒的东西全收掉。"""
     global child
@@ -172,124 +272,214 @@ def drain():
         except queue.Empty:
             return
         kind = msg[0]
-        if kind == "area":  # 只是窗口挪了位置，坐标跟着更新，别的什么都不用动
+        if kind == "area":
             state["area"] = msg[1]
+            ov.set_host_area(msg[1])
             continue
-        if kind == "chat":  # 微信切了会话，界面跟过去（用户正浏览别的会话时也跟，微信是准的）
+        if kind == "host_theme":
+            ov.set_host_theme(msg[1])
+            continue
+        if kind == "chat":
             state["chat"] = msg[1]
             ov.set_chat(msg[1])
+            ov.set_sample_count(style_sample_count(list(chat_of(msg[1])["history"])))
             continue
-        if kind == "debug":  # 调试视图的一帧；窗口不在就直接丢掉
+        if kind == "debug":
             if dbg is not None:
                 dbg.show_packet(msg[1])
             continue
-        if kind == "status":  # 单帧识别失败/报错，提示一下就好，别把正在跑的分析和已知坐标清掉
+        if kind == "status":
             ov.set_status(msg[1], "warning")
             ov.log(msg[1])
             continue
-        if kind == "paused":  # 子进程确认已暂停
+        if kind == "paused":
             ov.set_capture(False)
             continue
-        if kind == "resumed":  # 子进程重新开始采集
+        if kind == "resumed":
             ov.set_capture(True)
             continue
-        if kind == "dead":  # 采集彻底停了（微信关了之类），这才是真的要清状态
+        if kind == "dead":
             state["area"] = None
-            for c in chats.values():  # 在跑的分析作废，回来的结果不再往界面上贴
+            state["hwnd"] = None
+            state["debounce"].clear()
+            ov.set_host_hwnd(None)
+            ov.set_host_area(None)
+            for c in chats.values():
                 c["rev"] += 1
             state["rerun"] = None
             ov.invalidate_replies()
             ov.set_busy(False)
             ov.set_capture(False, msg[1])
             ov.log(msg[1])
-            if child is not None:  # 子进程已经不干活了，收掉引用，下次打开开关重开一个
+            if child is not None:
                 child.terminate()
                 child.join()
                 child = None
             continue
         _, title, new, area = msg
         state["area"] = area
+        ov.set_host_area(area)
         chat = chat_of(title)
-        chat["rev"] += 1  # 这个会话有新消息了，它在跑的分析作废
-        if title == ov.current_chat():  # 看的是别的会话就别把人家的候选划掉
-            ov.invalidate_replies()
         for who, name, text in new:
+            # 记录用户人工回复前，取上一条对方消息与上次 AI 给出的候选，做实时对比学习
+            if who == "me":
+                last_her = next((m[1] for m in reversed(chat["history"]) if m[0] == "her"), None)
+                last_cands = (chat.get("result") or {}).get("candidates") or []
+                learned = persona.record_human_reply(
+                    title, text,
+                    last_candidates=last_cands,
+                    last_her_text=last_her,
+                    last_filled_text=chat.get("last_filled"),
+                )
+                chat["last_filled"] = None
+                if learned.get("learned_correction"):
+                    ov.log(f"[口吻学习] 已吸收人工回复纠偏：「{text}」")
+                if learned.get("learned_sample"):
+                    ov.refresh_persona_ui()
             chat["history"].append((who, text, name))
+            # 旁路收集钩子：全量落盘（不受群聊噪点过滤影响，确保 MIBO 记忆完整）
+            collector.collect(title, who, name, text)
             ov.log_message(who, text, name, chat=title)
-            if who == "her" and name:  # 群里发过言的人，去重后最近的排最前
+            if who == "her" and name:
                 if name in chat["senders"]:
                     chat["senders"].remove(name)
                 chat["senders"].insert(0, name)
-        ov.set_targets(title, chat["senders"], target_of(title))  # 显不显示这一行由悬浮窗按开关决定
-        if new[-1][0] == "her":  # 只有对方最新说话才值得分析
+        ov.set_targets(title, chat["senders"], target_of(title))
+        ov.set_sample_count(style_sample_count(list(chat["history"])) + persona.stats()["samples"])
+
+        if new[-1][0] != "her":
+            # 己方回复后取消防抖、清除待发保护，静默淡出建议条
+            chat["rev"] += 1
+            state["debounce"].pop(title, None)
+            state["rerun"] = None
+            ov.set_pending_refresh(False)
+            ov.set_busy(False)
+            ov.set_status("你已回复，等待对方的新消息")
+            continue
+
+        if settings.is_chat_reply_muted(title):
+            chat["result"] = None
+            continue
+
+        is_group = bool(chat["senders"]) or any(name for _, name, _ in new)
+        her_texts = [text for who, _, text in new if who == "her"]
+
+        # 护栏 1：群聊噪点过滤（纯表情/单字/笑声/附和不冲掉现有合理候选，也不烧 token）
+        if is_group and settings.group_noise_filter() and her_texts and all(is_group_noise(t) for t in her_texts):
+            continue
+
+        # 护栏 2：待发保护（群聊眼前已有合理建议正在展示时，不粗暴抹掉，仅亮「新消息 · 刷新」提示）
+        if (is_group and settings.protect_pending_reply()
+                and title == ov.current_chat() and ov.has_active_suggestions()):
+            ov.set_pending_refresh(True)
+            continue
+
+        chat["rev"] += 1
+        if title == ov.current_chat():
+            ov.invalidate_replies()
+
+        # 护栏 3：群聊 1.4s 防抖合并连发消息；单聊仍即时触发
+        if is_group:
+            state["debounce"][title] = (time.monotonic() + _GROUP_DEBOUNCE_SEC, chat["rev"])
+        else:
             msgs = list(chat["history"])
             if state["busy"]:
                 state["rerun"] = (title, msgs)
                 ov.set_busy(True)
             else:
                 start_analyze(title, msgs)
-        else:
-            state["rerun"] = None
-            ov.set_busy(False)
-            ov.set_status("你已回复，等待对方的新消息")
 
 
 def tick():
     try:
         drain()
+        _flush_debounced()
+        # 硬看门狗：避免任意极端网络/子进程挂起把 state["busy"] 永久锁死
+        if state["busy"] and state["busy_since"] and (time.monotonic() - state["busy_since"]) > _BUSY_WATCHDOG_SEC:
+            state["busy"] = False
+            state["busy_since"] = 0.0
+            state["job_id"] += 1
+            ov.log("[看门狗] 上次分析超过 65 秒未返回，已自动复位调度状态")
+            if state["rerun"]:
+                (t, msgs), state["rerun"] = state["rerun"], None
+                start_analyze(t, msgs)
+            else:
+                ov.set_busy(False)
+                ov.set_status("上次请求响应超时，已自动恢复；新消息到来后会继续伴聊。", "error")
         while not update_result.empty():
             latest, url = update_result.get()
             ov.set_update(latest, url)
         while not results.empty():
-            kind, r, title, revision = results.get()
-            state["busy"] = False
-            if state["rerun"]:  # 分析期间又来了新消息，接着跑最新的
-                (t, msgs), state["rerun"] = state["rerun"], None
-                start_analyze(t, msgs)
+            kind, r, title, revision, job_id = results.get()
+            if job_id != state["job_id"]:
+                continue  # 已被看门狗或新任务取代的陈旧回调直接丢弃
+            if kind == "partial":
+                # 极速首稿（~1秒出结果）：若会话还没过期且伴聊仍开着，立刻展示给用户点选，后台继续完成排序
+                if (revision == chat_of(title)["rev"]
+                        and capture_on.is_set()
+                        and not settings.is_chat_reply_muted(title)):
+                    chat_of(title)["result"] = r
+                    if title == ov.current_chat():
+                        ov.show(r)
                 continue
-            if revision != chat_of(title)["rev"]:  # 这个会话后来又说话了，这份结果过期了
+            state["busy"] = False
+            state["busy_since"] = 0.0
+            if state["rerun"]:
+                (t, msgs), state["rerun"] = state["rerun"], None
+                if capture_on.is_set() and not settings.is_chat_reply_muted(t):
+                    start_analyze(t, msgs)
+                    continue
+            if revision != chat_of(title)["rev"] or not capture_on.is_set() or settings.is_chat_reply_muted(title):
                 ov.set_busy(False)
                 continue
             if kind == "ok":
-                chat_of(title)["result"] = r  # 先存着；正看着这个会话才立刻贴上去
+                chat_of(title)["result"] = r
                 if title == ov.current_chat():
                     ov.show(r)
                 else:
                     ov.set_busy(False)
             else:
                 ov.set_busy(False)
-                ov.set_status("生成失败，请检查网络和服务设置；新消息到来后会重试。", "error")
+                err_txt = str(r or "")
+                # 将关键可读错误信息直接展示给用户（如 Gemini 个人 OAuth 停用、未登录等）
+                short_err = err_txt.replace("分析失败: ", "").strip()[:90]
+                ov.set_status(short_err or "生成失败，请检查网络和服务设置；新消息到来后会重试。", "error")
                 ov.log(r)
     except Exception:
-        traceback.print_exc()  # 一帧出错不退出
+        traceback.print_exc()
     ov.after(50, tick)
 
 
-if __name__ == "__main__":  # Windows 的 spawn 会让子进程重新执行本文件，没这行就无限套娃开进程
-    multiprocessing.freeze_support()  # 打包成 exe 后 spawn 出来的子进程会重跑一遍 exe，没这行就无限弹界面
+if __name__ == "__main__":
+    multiprocessing.freeze_support()
+    single_instance.acquire_single_instance(replace_existing=True)
     ctypes.windll.user32.SetProcessDPIAware()
     q = multiprocessing.Queue()
-    capture_on = multiprocessing.Event()  # 父子进程共用的开关，置位=采集
-    debug_on = multiprocessing.Event()  # 同上，置位=子进程往队列里送整帧给调试窗
+    capture_on = multiprocessing.Event()
+    debug_on = multiprocessing.Event()
     child = dbg = None
     ov = Overlay(on_fill=fill_reply, on_toggle_capture=on_toggle_capture,
                  on_target_change=on_target_change, on_toggle_debug=set_debug,
                  on_language_changed=on_language_changed,
+                 on_toggle_reply_mute=on_toggle_reply_mute,
+                 on_manual_refresh=on_manual_refresh,
                  result_of=lambda t: chats.get(t, {}).get("result"))
     try:
         state["hwnd"], found = find_chat_hwnd()
         state["app"] = found.key
+        ov.set_host_hwnd(state["hwnd"])
     except RuntimeError:
-        ov.set_capture(False, "未找到聊天窗口，打开后再开启采集")
+        ov.set_capture(False, "未找到聊天窗口，打开后再开启伴聊")
     else:
         capture_on.set()
         child = spawn_worker()
-    if settings.debug_view():  # 上次开着就直接开回来
+    if settings.debug_view():
         set_debug(True)
-    if not settings.has_jev_key():
-        ov.set_status("请先在设置中配置模型", "warning")
+    ready_cli = settings.connection_mode() == "cli" and bool(settings.cli_agent() or cli_agents.find_best_ready_agent())
+    if not ready_cli and not settings.has_llm_key():
+        ov.set_status("请先在设置中配置模型或连接 CLI Agent", "warning")
         ov.after(0, ov.open_settings)
-    if settings.check_update() and update.parse_version(VERSION):  # 开发版没有版本号，不查也不烦源码用户
+    if settings.check_update() and update.parse_version(VERSION):
         threading.Thread(target=check_update_bg, daemon=True).start()
     ov.after(50, tick)
     try:
@@ -297,3 +487,4 @@ if __name__ == "__main__":  # Windows 的 spawn 会让子进程重新执行本�
     finally:
         if child is not None:
             child.terminate()
+        single_instance.release_single_instance()

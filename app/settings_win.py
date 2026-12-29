@@ -767,23 +767,38 @@ class SettingsWindow(QWidget):
         mid.setSpacing(12)
 
         left_col = QVBoxLayout()
-        left_col.setSpacing(8)
+        left_col.setSpacing(7)
+        cp = (12, 6, 12, 6)
         self.curChatLabel = self._make_lbl("当前会话：尚未识别", "sectionLabel")
         left_col.addWidget(self.curChatLabel)
 
         sess_group = _GroupCard(page)
         self.curSyncSwitch = self._new_toggle(sess_group)
         self.curSyncSwitch.checkedChanged.connect(self._on_cur_sync_toggled)
-        sess_group.add_kv_row("同步聊天记录", self.curSyncSwitch, "按会话自动追加写入本地 JSONL 文件")
+        sess_group.add_kv_row("同步聊天记录", self.curSyncSwitch, "按会话追加写入本地 JSONL 文件", padding=cp)
 
         self.curReplySwitch = self._new_toggle(sess_group)
         self.curReplySwitch.checkedChanged.connect(self._on_cur_reply_toggled)
-        sess_group.add_kv_row("启用伴聊建议", self.curReplySwitch, "按会话自动记住上次开关；关闭隐藏底部提示且零 token")
+        sess_group.add_kv_row("启用伴聊建议", self.curReplySwitch, "按会话记住开关；关闭隐藏提示且零 token", padding=cp)
 
         self.debugSwitch = self._new_toggle(sess_group)
         self.debugSwitch.checkedChanged.connect(self._debug_toggled)
-        sess_group.add_kv_row("OCR 调试窗口", self.debugSwitch, "实时可视化识别框")
+        sess_group.add_kv_row("OCR 调试窗口", self.debugSwitch, "实时可视化识别框", padding=cp)
         left_col.addWidget(sess_group)
+
+        # 新对话默认策略（默认伴聊与同步均关闭，按需开启）
+        left_col.addWidget(self._make_lbl("新对话默认策略", "sectionLabel"))
+        def_group = _GroupCard(page)
+        self.defaultCompanionSwitch = self._new_toggle(def_group)
+        self.defaultCompanionSwitch.checkedChanged.connect(self._default_companion_toggled)
+        def_group.add_kv_row("新对话默认开启伴聊", self.defaultCompanionSwitch,
+                             "关闭 = 默认静默，按需点挂耳「伴聊」", padding=cp)
+
+        self.defaultSyncSwitch = self._new_toggle(def_group)
+        self.defaultSyncSwitch.checkedChanged.connect(self._default_sync_toggled)
+        def_group.add_kv_row("新对话默认开启同步", self.defaultSyncSwitch,
+                             "关闭 = 默认不落盘，按需点挂耳「同步」", padding=cp)
+        left_col.addWidget(def_group)
 
         self.syncedListLabel = self._make_lbl("", "rowSub")
         self.syncedListLabel.setWordWrap(True)
@@ -1730,21 +1745,30 @@ class SettingsWindow(QWidget):
         has_chat = bool(chat)
         self.curSyncSwitch.setEnabled(has_chat)
         self.curReplySwitch.setEnabled(has_chat)
-        self.curSyncSwitch.blockSignals(True)
-        self.curSyncSwitch.setChecked(settings.is_chat_synced(chat) if has_chat else False)
-        self.curSyncSwitch.blockSignals(False)
-        self.curReplySwitch.blockSignals(True)
-        self.curReplySwitch.setChecked((not settings.is_chat_reply_muted(chat)) if has_chat else True)
-        self.curReplySwitch.blockSignals(False)
+        self._set_toggle_quiet(self.curSyncSwitch, settings.is_chat_synced(chat) if has_chat else False)
+        self._set_toggle_quiet(self.curReplySwitch, (not settings.is_chat_reply_muted(chat)) if has_chat else False)
 
-        synced = settings.sync_chats()
-        muted = settings.muted_reply_chats()
-        self.syncedListLabel.setText(
-            f"已开启同步（{len(synced)}）：{'、'.join(synced)}" if synced else "已开启同步：暂无"
-        )
-        self.mutedListLabel.setText(
-            f"已关闭伴聊（{len(muted)}）：{'、'.join(muted)}" if muted else "已关闭伴聊：暂无"
-        )
+        if settings.default_sync_on():
+            ms = settings.muted_sync_chats()
+            self.syncedListLabel.setText(
+                f"默认同步 · 已排除（{len(ms)}）：{'、'.join(ms)}" if ms else "默认同步：全部会话已开启"
+            )
+        else:
+            synced = settings.sync_chats()
+            self.syncedListLabel.setText(
+                f"已开启同步（{len(synced)}）：{'、'.join(synced)}" if synced else "已开启同步：暂无（默认关闭）"
+            )
+
+        if settings.default_companion_on():
+            muted = settings.muted_reply_chats()
+            self.mutedListLabel.setText(
+                f"默认伴聊 · 已关闭（{len(muted)}）：{'、'.join(muted)}" if muted else "默认伴聊：全部会话已开启"
+            )
+        else:
+            enabled = settings.enabled_reply_chats()
+            self.mutedListLabel.setText(
+                f"已开启伴聊（{len(enabled)}）：{'、'.join(enabled)}" if enabled else "已开启伴聊：暂无（默认关闭）"
+            )
 
     def refresh_sample_nudge(self, sample_count: int):
         total = max(sample_count, persona.stats()["samples"])
@@ -1804,6 +1828,8 @@ class SettingsWindow(QWidget):
         self.repoEdit.setText(settings.update_repo())
         self.dirEdit.setText(settings.collected_dir())
         self._set_toggle_quiet(self.glowSwitch, settings.glow_border())
+        self._set_toggle_quiet(self.defaultCompanionSwitch, settings.default_companion_on())
+        self._set_toggle_quiet(self.defaultSyncSwitch, settings.default_sync_on())
         self.set_debug_switch(settings.debug_view())
         self._sync_model_fields()
         self.refresh_sync_summary()
@@ -1838,6 +1864,25 @@ class SettingsWindow(QWidget):
     def _update_toggled(self, on: bool):
         settings.save(check_update_on=on)
         self._show_feedback("已开启启动检查更新。" if on else "已关闭启动检查更新。")
+
+    def _default_companion_toggled(self, on: bool):
+        settings.save(default_companion_on_val=on)
+        chat = self.owner.current_chat()
+        if chat and settings.is_chat_reply_muted(chat):
+            self.owner.lyrics.hide()
+        self.owner._refresh_rail_buttons()
+        self.refresh_sync_summary()
+        self._show_feedback(
+            "新对话将默认开启伴聊。" if on else "新对话已切为默认关闭伴聊，需在挂耳按需开启。"
+        )
+
+    def _default_sync_toggled(self, on: bool):
+        settings.save(default_sync_on_val=on)
+        self.owner._refresh_rail_buttons()
+        self.refresh_sync_summary()
+        self._show_feedback(
+            "新对话将默认开启本地同步。" if on else "新对话已切为默认关闭同步，需在挂耳按需开启。"
+        )
 
     def _on_cur_sync_toggled(self, on: bool):
         chat = self.owner.current_chat()
@@ -1920,6 +1965,8 @@ class SettingsWindow(QWidget):
                 protect_pending_reply_on=self.protectSwitch.isChecked(),
                 persona_learning_on=self.personaSwitch.isChecked(),
                 moments_vision_on=self.momentsVisionSwitch.isChecked(),
+                default_companion_on_val=self.defaultCompanionSwitch.isChecked(),
+                default_sync_on_val=self.defaultSyncSwitch.isChecked(),
                 connection_mode_text=conn_mode,
                 cli_agent_text=self._cli_selected,
                 cli_model_text=self.cliModelEdit.text().strip(),

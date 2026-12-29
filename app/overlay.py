@@ -1647,7 +1647,7 @@ class Overlay:
         pal = _THEMES[self._theme]
         chat = self.current_chat()
         synced = settings.is_chat_synced(chat) if chat else False
-        muted_reply = settings.is_chat_reply_muted(chat) if chat else False
+        muted_reply = settings.is_chat_reply_muted(chat)
         chat_companion_on = self._capture_on and not muted_reply
 
         if chat_companion_on:
@@ -1660,7 +1660,9 @@ class Overlay:
             self.rail.chatBtn.setToolTip("全局采集已暂停 · 点击恢复伴聊")
         else:
             self.rail.chatBtn.set_state("伴聊", dot_color=pal["gray_dot"], active=False, muted=True)
-            self.rail.chatBtn.setToolTip(f"「{chat}」伴聊已关闭 · 点击开启（自动记住本会话设置）")
+            tip_off = (f"「{chat}」伴聊已关闭 · 点击开启（自动记住本会话设置）"
+                       if chat else "新对话默认关闭伴聊 · 点开对话后点击开启")
+            self.rail.chatBtn.setToolTip(tip_off)
         # 外缘边框仅在全局暂停时切换灰框，保证微光细框与挂耳无缝连贯
         self.rail.set_paused(not self._capture_on)
 

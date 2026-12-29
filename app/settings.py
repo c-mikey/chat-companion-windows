@@ -144,52 +144,94 @@ def use_jev() -> bool:
     return connection_mode() == "api" and has_jev_key()
 
 
+def default_companion_on() -> bool:
+    """新对话默认是否开启伴聊（默认 False = 关闭，按需点击挂耳「伴聊」开启并按会话记住）。"""
+    return bool(_read("default_companion_on", False))
+
+
+def default_sync_on() -> bool:
+    """新对话默认是否开启同步落盘（默认 False = 关闭，按需点击挂耳「同步」开启并按会话记住）。"""
+    return bool(_read("default_sync_on", False))
+
+
 def sync_chats() -> list[str]:
-    """开启了「同步给 MIBO」的会话名列表。"""
+    """按需开启了本地同步（JSONL）的会话白名单。"""
     return _read_str_list("sync_chats")
+
+
+def muted_sync_chats() -> list[str]:
+    """在「新对话默认开启同步」模式下手动关闭同步的会话黑名单。"""
+    return _read_str_list("muted_sync_chats")
 
 
 def is_chat_synced(chat_name: str) -> bool:
     title = str(chat_name or "").strip()
-    return bool(title) and title in sync_chats()
+    if not title:
+        return False
+    if default_sync_on():
+        return title not in muted_sync_chats()
+    return title in sync_chats()
 
 
 def set_chat_synced(chat_name: str, on: bool) -> list[str]:
-    """即时开/关某个会话的 MIBO 落盘同步，并立即写回 config.json。"""
+    """即时开/关某个会话的本地落盘同步，并同步维护白/黑名单写回 config.json。"""
     title = str(chat_name or "").strip()
-    cur = sync_chats()
+    enabled = sync_chats()
+    muted = muted_sync_chats()
     if not title:
-        return cur
-    if on and title not in cur:
-        cur.append(title)
-    elif not on and title in cur:
-        cur.remove(title)
-    save(sync_chats_list=cur)
-    return cur
+        return enabled
+    if on:
+        if title not in enabled:
+            enabled.append(title)
+        if title in muted:
+            muted.remove(title)
+    else:
+        if title in enabled:
+            enabled.remove(title)
+        if title not in muted:
+            muted.append(title)
+    save(sync_chats_list=enabled, muted_sync_chats_list=muted)
+    return enabled
+
+
+def enabled_reply_chats() -> list[str]:
+    """在「新对话默认关闭伴聊」模式下按需开启了伴聊的会话白名单。"""
+    return _read_str_list("enabled_reply_chats")
 
 
 def muted_reply_chats() -> list[str]:
-    """开启了「静默免打扰（不出回复建议，仅可配合同步落盘）」的会话名列表。"""
+    """在「新对话默认开启伴聊」模式下手动关闭了伴聊的会话黑名单。"""
     return _read_str_list("muted_reply_chats")
 
 
 def is_chat_reply_muted(chat_name: str) -> bool:
     title = str(chat_name or "").strip()
-    return bool(title) and title in muted_reply_chats()
+    if not title:
+        return not default_companion_on()
+    if default_companion_on():
+        return title in muted_reply_chats()
+    return title not in enabled_reply_chats()
 
 
 def set_chat_reply_muted(chat_name: str, muted: bool) -> list[str]:
-    """即时开/关某个会话的回复建议静音状态，并立即写回 config.json。"""
+    """即时开/关某个会话的伴聊状态，并同步维护白/黑名单写回 config.json。"""
     title = str(chat_name or "").strip()
-    cur = muted_reply_chats()
+    cur_muted = muted_reply_chats()
+    cur_enabled = enabled_reply_chats()
     if not title:
-        return cur
-    if muted and title not in cur:
-        cur.append(title)
-    elif not muted and title in cur:
-        cur.remove(title)
-    save(muted_reply_chats_list=cur)
-    return cur
+        return cur_muted
+    if muted:
+        if title not in cur_muted:
+            cur_muted.append(title)
+        if title in cur_enabled:
+            cur_enabled.remove(title)
+    else:
+        if title in cur_muted:
+            cur_muted.remove(title)
+        if title not in cur_enabled:
+            cur_enabled.append(title)
+    save(muted_reply_chats_list=cur_muted, enabled_reply_chats_list=cur_enabled)
+    return cur_muted
 
 
 def jev_provider() -> str:
@@ -327,7 +369,11 @@ def save(relationship_text: str | None = None, context_n: int | None = None, *,
          check_update_on: bool | None = None, debug_view_on: bool | None = None,
          lang_text: str | None = None, theme_text: str | None = None,
          sync_chats_list: list[str] | None = None,
+         muted_sync_chats_list: list[str] | None = None,
+         enabled_reply_chats_list: list[str] | None = None,
          muted_reply_chats_list: list[str] | None = None,
+         default_companion_on_val: bool | None = None,
+         default_sync_on_val: bool | None = None,
          update_repo_text: str | None = None,
          collected_dir_text: str | None = None,
          glow_border_on: bool | None = None,
@@ -374,6 +420,8 @@ def save(relationship_text: str | None = None, context_n: int | None = None, *,
     repo_val = update_repo() if update_repo_text is None else str(update_repo_text).strip()
     cdir_val = str(_read("collected_dir") or "").strip() if collected_dir_text is None else str(collected_dir_text).strip()
     synced = sync_chats() if sync_chats_list is None else _clean_list(sync_chats_list)
+    muted_sync = muted_sync_chats() if muted_sync_chats_list is None else _clean_list(muted_sync_chats_list)
+    enabled_reply = enabled_reply_chats() if enabled_reply_chats_list is None else _clean_list(enabled_reply_chats_list)
     muted = muted_reply_chats() if muted_reply_chats_list is None else _clean_list(muted_reply_chats_list)
 
     data = {
@@ -399,7 +447,11 @@ def save(relationship_text: str | None = None, context_n: int | None = None, *,
         "use_jev": flag(use_jev_on, use_jev),
         "debug_view": flag(debug_view_on, debug_view),
         "theme": theme_val,
+        "default_companion_on": flag(default_companion_on_val, default_companion_on),
+        "default_sync_on": flag(default_sync_on_val, default_sync_on),
         "sync_chats": synced,
+        "muted_sync_chats": muted_sync,
+        "enabled_reply_chats": enabled_reply,
         "muted_reply_chats": muted,
     }
     lang = _read("lang") if lang_text is None else lang_text.strip().lower()

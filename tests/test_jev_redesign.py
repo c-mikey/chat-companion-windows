@@ -363,7 +363,15 @@ def test_qt_ui_v2_smoke():
                 assert not sw.isVisible()
 
                 # 2. 流线侧耳展开/折叠尺寸（已去掉外观快切按钮并收窄至 44px）
+                assert settings.default_companion_on() is False
+                assert settings.default_sync_on() is False
                 ov.set_chat("AI 效率讨论群")
+                # 默认均关闭：按需点亮该会话伴聊后再校验建议展示
+                assert settings.is_chat_reply_muted("AI 效率讨论群") is True
+                assert settings.is_chat_synced("AI 效率讨论群") is False
+                assert ov.rail.chatBtn._muted is True and ov.rail.syncBtn._muted is True
+                ov._toggle_chat_companion_from_rail()
+                assert settings.is_chat_reply_muted("AI 效率讨论群") is False
                 assert not hasattr(ov.rail, "themeMini")
                 assert ov.rail.width() == 44
                 ov.rail.set_collapsed(True)
@@ -404,32 +412,45 @@ def test_qt_ui_v2_smoke():
                 ov.lyrics._try_hover_expand()
                 assert ov.lyrics._expanded is False
 
-                # 4. 按会话记住伴聊开/关 + 关闭后底部提示条和重唤微标必须立刻隐藏且不再弹出
+                # 4. 默认伴聊与同步均关闭，按需开启并持久化记住 + 设置页切换默认策略
                 ov.set_chat("项目施工群")
-                ov.show(sample_result)
-                assert ov.lyrics.isVisible() and ov.rail.chatBtn._active is True
-                # 点击挂耳「伴聊」关闭当前会话伴聊
-                ov._toggle_chat_companion_from_rail()
                 assert settings.is_chat_reply_muted("项目施工群") is True
-                assert not ov.lyrics.isVisible()
-                assert not ov.rail.recallBtn.isVisible()
-                assert ov.rail.chatBtn._muted is True and ov.rail.chatBtn._active is False
-                # 关闭态下即使收到 show / set_busy 也绝不弹出底部提示条
+                assert settings.is_chat_synced("项目施工群") is False
+                # 未开启伴聊时即使收到 show / set_busy 也绝不弹出底部提示条
                 ov.show(sample_result)
                 assert not ov.lyrics.isVisible()
                 ov.set_busy(True)
                 assert not ov.lyrics.isVisible()
-                # 切换到另一个开启伴聊的会话：自动亮起并正常出建议
-                ov.set_chat("业主交流群")
-                assert ov.rail.chatBtn._active is True and ov.rail.chatBtn._muted is False
+                # 点击挂耳「伴聊」按需开启「项目施工群」
+                ov._toggle_chat_companion_from_rail()
+                assert settings.is_chat_reply_muted("项目施工群") is False
+                assert "项目施工群" in settings.enabled_reply_chats()
                 ov.show(sample_result)
-                assert ov.lyrics.isVisible()
-                # 再切回「项目施工群」：自动记住上次的关闭状态并立刻隐藏底部提示条
-                ov.set_chat("项目施工群")
+                assert ov.lyrics.isVisible() and ov.rail.chatBtn._active is True
+                # 切到未开启的新会话「业主交流群」：默认关闭，底部提示条立刻隐藏
+                ov.set_chat("业主交流群")
                 assert ov.rail.chatBtn._muted is True and ov.rail.chatBtn._active is False
                 assert not ov.lyrics.isVisible()
+                # 切回已开启的「项目施工群」：自动恢复开启
+                ov.set_chat("项目施工群")
+                assert ov.rail.chatBtn._active is True and ov.rail.chatBtn._muted is False
+                # 再次点击挂耳「伴聊」关闭：底部提示条和重唤微标立刻隐藏
+                ov.show(sample_result)
+                assert ov.lyrics.isVisible()
+                ov._toggle_chat_companion_from_rail()
+                assert settings.is_chat_reply_muted("项目施工群") is True
+                assert not ov.lyrics.isVisible()
+                assert not ov.rail.recallBtn.isVisible()
+                # 设置页打开「新对话默认开启伴聊」与「新对话默认开启同步」后即时生效
+                sw.defaultCompanionSwitch.setChecked(True)
+                sw.defaultSyncSwitch.setChecked(True)
+                ov.app.processEvents()
+                assert settings.default_companion_on() is True
+                assert settings.default_sync_on() is True
+                ov.set_chat("新来访客群")
+                assert settings.is_chat_reply_muted("新来访客群") is False
+                assert settings.is_chat_synced("新来访客群") is True
                 # 全局暂停采集时同样必须立刻隐藏底部提示条
-                ov.set_chat("业主交流群")
                 ov.show(sample_result)
                 assert ov.lyrics.isVisible()
                 ov.set_capture(False)

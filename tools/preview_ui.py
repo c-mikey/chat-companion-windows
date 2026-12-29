@@ -125,14 +125,18 @@ def main() -> int:
                      "connection_mode": "api", "cli_agent": "codex",
                      "cli_model": "", "use_jev": True,
                      "debug_view": args.state == "debug", "theme": "light",
-                     "sync_chats": [_CHAT], "muted_reply_chats": []}
+                     "default_companion_on": False, "default_sync_on": False,
+                     "sync_chats": [_CHAT], "muted_sync_chats": [],
+                     "enabled_reply_chats": [_CHAT], "muted_reply_chats": []}
 
     def save_demo_settings(relationship_text=None, context_n=None, *, jev_provider_text=None,
                            jev_key_text=None, jev_model_text=None, draft_provider_text=None,
                            llm_key_text=None, draft_model_text=None, draft_base_url_text=None,
                            reply_target_on=None, style_text=None, thinking_on=None,
                            check_update_on=None, debug_view_on=None, lang_text=None,
-                           theme_text=None, sync_chats_list=None, muted_reply_chats_list=None,
+                           theme_text=None, sync_chats_list=None, muted_sync_chats_list=None,
+                           enabled_reply_chats_list=None, muted_reply_chats_list=None,
+                           default_companion_on_val=None, default_sync_on_val=None,
                            update_repo_text=None, collected_dir_text=None, glow_border_on=None,
                            group_noise_filter_on=None, protect_pending_reply_on=None,
                            persona_learning_on=None, connection_mode_text=None,
@@ -160,11 +164,17 @@ def main() -> int:
                             ("protect_pending_reply", protect_pending_reply_on),
                             ("persona_learning", persona_learning_on),
                             ("moments_vision", moments_vision_on),
+                            ("default_companion_on", default_companion_on_val),
+                            ("default_sync_on", default_sync_on_val),
                             ("use_jev", use_jev_on)):
             if value is not None:
                 demo_settings[name] = bool(value)
         if sync_chats_list is not None:
             demo_settings["sync_chats"] = list(sync_chats_list)
+        if muted_sync_chats_list is not None:
+            demo_settings["muted_sync_chats"] = list(muted_sync_chats_list)
+        if enabled_reply_chats_list is not None:
+            demo_settings["enabled_reply_chats"] = list(enabled_reply_chats_list)
         if muted_reply_chats_list is not None:
             demo_settings["muted_reply_chats"] = list(muted_reply_chats_list)
 
@@ -212,14 +222,18 @@ def main() -> int:
         debug_view=lambda: demo_settings["debug_view"],
         theme=lambda: demo_settings["theme"],
         set_theme=lambda m: demo_settings.__setitem__("theme", m),
+        default_companion_on=lambda: demo_settings["default_companion_on"],
+        default_sync_on=lambda: demo_settings["default_sync_on"],
         sync_chats=lambda: list(demo_settings["sync_chats"]),
-        is_chat_synced=lambda c: c in demo_settings["sync_chats"],
+        muted_sync_chats=lambda: list(demo_settings["muted_sync_chats"]),
+        is_chat_synced=lambda c: (c not in demo_settings["muted_sync_chats"]) if demo_settings["default_sync_on"] else (c in demo_settings["sync_chats"]),
         set_chat_synced=lambda c, on: (
             demo_settings["sync_chats"].append(c) if (on and c not in demo_settings["sync_chats"])
             else (demo_settings["sync_chats"].remove(c) if (not on and c in demo_settings["sync_chats"]) else None)
         ),
+        enabled_reply_chats=lambda: list(demo_settings["enabled_reply_chats"]),
         muted_reply_chats=lambda: list(demo_settings["muted_reply_chats"]),
-        is_chat_reply_muted=lambda c: c in demo_settings["muted_reply_chats"],
+        is_chat_reply_muted=lambda c: (c in demo_settings["muted_reply_chats"]) if demo_settings["default_companion_on"] else (c not in demo_settings["enabled_reply_chats"]),
         set_chat_reply_muted=lambda c, m: (
             demo_settings["muted_reply_chats"].append(c) if (m and c not in demo_settings["muted_reply_chats"])
             else (demo_settings["muted_reply_chats"].remove(c) if (not m and c in demo_settings["muted_reply_chats"]) else None)

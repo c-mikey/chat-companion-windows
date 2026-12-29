@@ -27,8 +27,9 @@ def _turns(user_turns: list[str], assistant: str = "assistant") -> list[dict]:
 def chat(protocol: str, base_url: str | None, api_key: str, model: str, system: str,
          user_turns: list[str], *, temperature: float = 1.0, max_tokens: int = 400,
          thinking: bool = False, extra_body: dict | None = None,
-         headers: dict | None = None, timeout: float = 30) -> str:
-    """发一轮对话，返回模型输出的纯文本。
+         headers: dict | None = None, timeout: float = 30,
+         image_bytes: bytes | None = None) -> str:
+    """发一轮对话，返回模型输出的纯文本；支持可选纯内存 JPEG 字节的多模态看图输入。
 
     user_turns: 用户/助手交替的文本，奇数条，首尾都是用户说的（追问补齐候选就是 3 条）。
     thinking: 思考模式。OpenAI 协议没有统一字段，各家自己的开关由调用方经 extra_body 带进来；
@@ -36,25 +37,33 @@ def chat(protocol: str, base_url: str | None, api_key: str, model: str, system: 
     """
     if protocol == "anthropic":
         return _anthropic(base_url, api_key, model, system, user_turns,
-                          temperature, max_tokens, thinking, timeout)
+                          temperature, max_tokens, thinking, timeout, image_bytes)
     if protocol == "gemini":
         return _gemini(base_url, api_key, model, system, user_turns,
-                       temperature, max_tokens, thinking, timeout)
+                       temperature, max_tokens, thinking, timeout, image_bytes)
     return _openai(base_url, api_key, model, system, user_turns,
-                   temperature, max_tokens, extra_body, headers, timeout)
+                   temperature, max_tokens, extra_body, headers, timeout, image_bytes)
 
 
 def _openai(base_url, api_key, model, system, user_turns, temperature, max_tokens,
-            extra_body, headers, timeout) -> str:
+            extra_body, headers, timeout, image_bytes=None) -> str:
+    import base64
     import openai
 
+    msgs = _turns(user_turns)
+    if image_bytes and msgs:
+        b64 = base64.b64encode(image_bytes).decode("ascii")
+        msgs[0]["content"] = [
+            {"type": "text", "text": msgs[0]["content"]},
+            {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}},
+        ]
     try:
         client = openai.OpenAI(base_url=base_url or None, api_key=api_key,
                                timeout=timeout, max_retries=2,
                                **({"default_headers": headers} if headers else {}))
         resp = client.chat.completions.create(
             model=model,
-            messages=[{"role": "system", "content": system}] + _turns(user_turns),
+            messages=[{"role": "system", "content": system}] + msgs,
             temperature=temperature, max_tokens=max_tokens,
             stream=False,  # DeepSeek 要显式关；别家无所谓
             **({"extra_body": extra_body} if extra_body else {}))
@@ -64,9 +73,17 @@ def _openai(base_url, api_key, model, system, user_turns, temperature, max_token
 
 
 def _anthropic(base_url, api_key, model, system, user_turns, temperature, max_tokens,
-               thinking, timeout) -> str:
+               thinking, timeout, image_bytes=None) -> str:
+    import base64
     import anthropic
 
+    msgs = _turns(user_turns)
+    if image_bytes and msgs:
+        b64 = base64.b64encode(image_bytes).decode("ascii")
+        msgs[0]["content"] = [
+            {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": b64}},
+            {"type": "text", "text": msgs[0]["content"]},
+        ]
     extra = {}
     if thinking:
         extra["thinking"] = {"type": "enabled", "budget_tokens": _THINK_BUDGET}
@@ -76,7 +93,7 @@ def _anthropic(base_url, api_key, model, system, user_turns, temperature, max_to
         client = anthropic.Anthropic(base_url=base_url or None, api_key=api_key,
                                      timeout=timeout, max_retries=2)
         message = client.messages.create(model=model, system=system,
-                                         messages=_turns(user_turns), max_tokens=max_tokens,
+                                         messages=msgs, max_tokens=max_tokens,
                                          temperature=temperature, **extra)
     except Exception as exc:
         _fail(exc, "起草")
@@ -96,15 +113,19 @@ def _gemini_client(base_url, api_key, timeout):
 
 
 def _gemini(base_url, api_key, model, system, user_turns, temperature, max_tokens,
-            thinking, timeout) -> str:
+            thinking, timeout, image_bytes=None) -> str:
     try:
         client, types = _gemini_client(base_url, api_key, timeout)
         config = types.GenerateContentConfig(
             system_instruction=system, temperature=temperature, max_output_tokens=max_tokens,
             # thinking_budget=0 才是真的关掉；不传是让模型自己定（等于开着）
             thinking_config=None if thinking else types.ThinkingConfig(thinking_budget=0))
-        contents = [types.Content(role=m["role"], parts=[types.Part(text=m["content"])])
-                    for m in _turns(user_turns, assistant="model")]  # Gemini 那边助手叫 model
+        contents = []
+        for idx, m in enumerate(_turns(user_turns, assistant="model")):
+            parts = [types.Part(text=m["content"])]
+            if idx == 0 and image_bytes:
+                parts.insert(0, types.Part.from_bytes(data=image_bytes, mime_type="image/jpeg"))
+            contents.append(types.Content(role=m["role"], parts=parts))
         resp = client.models.generate_content(model=model, contents=contents, config=config)
     except Exception as exc:
         _fail(exc, "起草")

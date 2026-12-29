@@ -1274,7 +1274,9 @@ class _LyricsBar(QWidget):
             self._pending_refresh = False
             self.refreshBtn.hide()
             self.expRefreshBtn.hide()
-            self.show_toast("已填入聊天输入框 · 请确认后手动发送", level="normal", duration_ms=1400, hide_after=True)
+            tip = ("已填入评论框 · 请确认后手动发送" if self.owner.current_chat() == "朋友圈"
+                   else "已填入聊天输入框 · 请确认后手动发送")
+            self.show_toast(tip, level="normal", duration_ms=1400, hide_after=True)
 
     def _dismiss(self):
         self._pinned = False
@@ -1887,7 +1889,9 @@ class Overlay:
             self.invalidate_replies()
             if self._should_show_lyrics():
                 self._user_dismissed_lyrics = False
-                self.lyrics.set_loading("正在结合语境整理回复…")
+                load_txt = ("正在看这条朋友圈并整理评论…" if self.current_chat() == "朋友圈"
+                            else "正在结合语境整理回复…")
+                self.lyrics.set_loading(load_txt)
                 self._show_lyrics_bar()
         else:
             if not self.cands and self.lyrics.isVisible() and not self.lyrics._toast_text:
@@ -2010,6 +2014,12 @@ class Overlay:
             badge_level = "warn"
             badge_text = f"● 留意"
             header_hint = f"● {intent_txt} · 建议：{action_txt}"
+        elif result.get("scene") == "moments":
+            badge_level = "normal"
+            badge_text = f"✦ 回 {reply_to}" if reply_to else "✦ 评这条"
+            mode_tag = "看图" if result.get("used_vision") else "文字"
+            header_hint = (f"回复 {reply_to} · 点击填入评论框（{mode_tag}）" if reply_to
+                           else f"{len(self.cands)} 条朋友圈评论 · 点击填入评论框（{mode_tag}）")
         elif result.get("partial"):
             badge_level = "normal"
             badge_text = "✦ 推荐"

@@ -66,15 +66,11 @@ def _compute_input_click_point(win_rect: tuple[int, int, int, int], area: tuple[
     return int(cx), int(cy)
 
 
-def fill(hwnd, area, text):
-    """area = 消息区 (x0, y0, x1, y1)；输入框就在底线 y1 下面。"""
+def _focus_and_paste(hwnd, cx: int, cy: int, text: str) -> None:
+    """写剪贴板 → 激活窗口 → 点击目标输入区 → Ctrl+End → Ctrl+V（绝不按回车/发送）。"""
     from app.capture import unminimize
 
     set_clipboard(text)
-    r = w.RECT()
-    if ctypes.windll.dwmapi.DwmGetWindowAttribute(hwnd, 9, ctypes.byref(r), ctypes.sizeof(r)) != 0:  # 扩展边界，跟 WGC 帧对齐
-        u32.GetWindowRect(hwnd, ctypes.byref(r))
-    cx, cy = _compute_input_click_point((r.left, r.top, r.right, r.bottom), area)
     unminimize(hwnd)
 
     # SetForegroundWindow 有前台窗口保护，普通后台进程会被拒；AttachThreadInput 绕过
@@ -85,19 +81,18 @@ def fill(hwnd, area, text):
         u32.AttachThreadInput(our_tid, fg_tid, True)
         u32.SetForegroundWindow(hwnd)
         u32.AttachThreadInput(our_tid, fg_tid, False)
-        time.sleep(0.15)  # 给微信一点时间响应前台切换
+        time.sleep(0.15)  # 给聊天窗口一点时间响应前台切换
 
     old = w.POINT()
     u32.GetCursorPos(ctypes.byref(old))
-    u32.SetCursorPos(cx, cy)
+    u32.SetCursorPos(int(cx), int(cy))
     time.sleep(0.05)
     u32.mouse_event(0x2, 0, 0, 0, 0)  # 左键按下
     u32.mouse_event(0x4, 0, 0, 0, 0)  # 抬起
     time.sleep(0.05)
     u32.SetCursorPos(old.x, old.y)
     time.sleep(0.05)
-    # 光标移到已有文本的绝对末尾：点击落在文字中间时 caret 会插在中间，
-    # 连续多次填入就串行错乱；Ctrl+End 保证新内容永远追加在最后
+    # 光标移到已有文本的绝对末尾：避免点击落在中间导致串行错乱
     u32.keybd_event(0x11, 0, 0, 0)  # Ctrl 按下
     u32.keybd_event(0x23, 0, 0, 0)  # End 按下（VK_END）
     u32.keybd_event(0x23, 0, 2, 0)  # End 抬起
@@ -108,3 +103,34 @@ def fill(hwnd, area, text):
     u32.keybd_event(0x56, 0, 2, 0)
     u32.keybd_event(0x11, 0, 2, 0)
     # 到此为止。发不发、改不改，人来。
+
+
+def _compute_box_click_point(win_rect: tuple[int, int, int, int], box: tuple[int, int, int, int]) -> tuple[int, int]:
+    """朋友圈绿色评论框 (cx0, cy0, cx1, cy1) 的安全点击坐标：落在左上文字区，远离右下「发送」按钮。"""
+    left, top, right, bottom = win_rect
+    cx0, cy0, cx1, cy1 = box
+    bw = max(0, cx1 - cx0)
+    bh = max(0, cy1 - cy0)
+    dx = max(24, min(88, int(bw * 0.16)))
+    dy = max(18, min(34, int(bh * 0.28)))
+    cx = min(right - 20, left + cx0 + dx)
+    cy = min(bottom - 18, top + cy0 + dy)
+    return int(cx), int(cy)
+
+
+def fill(hwnd, area, text):
+    """area = 消息区 (x0, y0, x1, y1)；输入框就在底线 y1 下面。"""
+    r = w.RECT()
+    if ctypes.windll.dwmapi.DwmGetWindowAttribute(hwnd, 9, ctypes.byref(r), ctypes.sizeof(r)) != 0:  # 扩展边界，跟 WGC 帧对齐
+        u32.GetWindowRect(hwnd, ctypes.byref(r))
+    cx, cy = _compute_input_click_point((r.left, r.top, r.right, r.bottom), area)
+    _focus_and_paste(hwnd, cx, cy, text)
+
+
+def fill_box(hwnd, box, text):
+    """将朋友圈评论建议精准填入指定的绿色评论输入框 box=(x0, y0, x1, y1)，绝不触碰右下「发送」。"""
+    r = w.RECT()
+    if ctypes.windll.dwmapi.DwmGetWindowAttribute(hwnd, 9, ctypes.byref(r), ctypes.sizeof(r)) != 0:
+        u32.GetWindowRect(hwnd, ctypes.byref(r))
+    cx, cy = _compute_box_click_point((r.left, r.top, r.right, r.bottom), box)
+    _focus_and_paste(hwnd, cx, cy, text)

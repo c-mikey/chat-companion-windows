@@ -917,6 +917,11 @@ class SettingsWindow(QWidget):
         tl.addWidget(self.atCheck)
         tl.addWidget(self.targetSwitch)
         g2.add_kv_row("群聊指定回复对象", t_wrap, "右键侧耳可切换针对特定群友回复", padding=cp)
+
+        self.momentsVisionSwitch = self._new_toggle(g2)
+        self.momentsVisionSwitch.checkedChanged.connect(self._moments_vision_toggled)
+        g2.add_kv_row("朋友圈评论看图", self.momentsVisionSwitch,
+                      "点开微信朋友圈评论框自动给建议；开启支持看图+读文，关闭仅用离线 OCR 文字", padding=cp)
         lay.addWidget(g2)
         lay.addStretch(1)
         self.stack.addWidget(page)
@@ -1783,6 +1788,7 @@ class SettingsWindow(QWidget):
         self._set_toggle_quiet(self.noiseSwitch, settings.group_noise_filter())
         self._set_toggle_quiet(self.protectSwitch, settings.protect_pending_reply())
         self._set_toggle_quiet(self.personaSwitch, settings.persona_learning())
+        self._set_toggle_quiet(self.momentsVisionSwitch, settings.moments_vision())
         self._set_group(self.jev, settings.jev_provider(), settings.jev_model())
         self._set_group(self.draft, settings.draft_provider(), settings.draft_model())
         self.baseEdit.setText(settings.draft_base_url())
@@ -1824,6 +1830,10 @@ class SettingsWindow(QWidget):
     def _target_toggled(self, on: bool):
         settings.save(reply_target_on=on)
         self._show_feedback("已开启群聊指定回复对象。" if on else "已关闭群聊指定回复对象。")
+
+    def _moments_vision_toggled(self, on: bool):
+        settings.save(moments_vision_on=on)
+        self._show_feedback("朋友圈评论已开启看图 + 读文模式。" if on else "朋友圈评论已切为仅离线 OCR 文字模式（绝不传图）。")
 
     def _update_toggled(self, on: bool):
         settings.save(check_update_on=on)
@@ -1909,6 +1919,7 @@ class SettingsWindow(QWidget):
                 group_noise_filter_on=self.noiseSwitch.isChecked(),
                 protect_pending_reply_on=self.protectSwitch.isChecked(),
                 persona_learning_on=self.personaSwitch.isChecked(),
+                moments_vision_on=self.momentsVisionSwitch.isChecked(),
                 connection_mode_text=conn_mode,
                 cli_agent_text=self._cli_selected,
                 cli_model_text=self.cliModelEdit.text().strip(),

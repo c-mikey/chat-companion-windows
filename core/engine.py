@@ -8,11 +8,11 @@ from __future__ import annotations
 import concurrent.futures
 
 try:
-    from .draft import draft_candidates
+    from .draft import draft_candidates, draft_moment_comments
     from .jev_client import JevError, ask
     from .questions import JUDGE_QUESTIONS, build_rank_question, build_state, guidance_text
 except ImportError:
-    from draft import draft_candidates
+    from draft import draft_candidates, draft_moment_comments
     from jev_client import JevError, ask
     from questions import JUDGE_QUESTIONS, build_rank_question, build_state, guidance_text
 
@@ -168,6 +168,49 @@ def analyze(messages: list, relationship: str, model: str | None = None,
         "answers": answers,
         "usage": usage,
         "reply_to": reply_to,
+    }
+
+
+def analyze_moment(
+    ocr_lines: list[str],
+    *,
+    image_bytes: bytes | None = None,
+    reply_to: str | None = None,
+    model: str | None = None,
+    timeout: float = 28,
+    provider: str = "deepseek",
+    base_url: str | None = None,
+    style: str = "",
+    thinking: bool = False,
+    extra_samples: list[str] | None = None,
+    persona_note: str = "",
+    cli_agent: str | None = None,
+) -> dict:
+    """单条微信朋友圈评论分析入口：返回与聊天建议完全同构的结果 dict，直接复用底部歌词条展示。"""
+    candidates = draft_moment_comments(
+        ocr_lines,
+        image_bytes=image_bytes,
+        reply_to=reply_to,
+        provider=provider,
+        model=model,
+        base_url=base_url,
+        timeout=timeout,
+        style=style,
+        thinking=thinking,
+        extra_samples=extra_samples,
+        persona_note=persona_note,
+        cli_agent=cli_agent,
+    )
+    return {
+        "candidates": candidates,
+        "best_index": 0,
+        "best_reply": candidates[0],
+        "scores": [0.0] * len(candidates),
+        "answers": {},
+        "usage": {},
+        "reply_to": reply_to,
+        "scene": "moments",
+        "used_vision": bool(image_bytes),
     }
 
 

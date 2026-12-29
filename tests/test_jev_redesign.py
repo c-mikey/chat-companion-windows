@@ -17,7 +17,7 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from app import collector, persona, settings, single_instance, update, window_track
+from app import collector, moments, persona, settings, single_instance, update, window_track
 from core import cli_agents, draft, engine, questions
 
 
@@ -473,7 +473,7 @@ def test_packaging_fill_and_hygiene():
     assert "wechat-mp.png" not in spec_text
     assert 'NAME = "chat-companion-windows"' in spec_text
     assert 'icon="app/jev.ico"' in spec_text
-    for mod in ("app.collector", "app.persona", "app.settings_win",
+    for mod in ("app.collector", "app.moments", "app.persona", "app.settings_win",
                 "app.single_instance", "app.window_track", "core.cli_agents"):
         assert mod in spec_text, f"jev.spec 漏收模块: {mod}"
 
@@ -503,6 +503,76 @@ def test_packaging_fill_and_hygiene():
     print("[PASS] 打包配置、高分屏填入坐标、开源文案与 Claude 深度思考自测通过")
 
 
+def test_moments_detection_and_comment_pipeline():
+    """验证朋友圈像素锚点（绿条导航、1px 绿空心评论框、防绿色实心图误判、单条动态裁剪、回填避让发送键）与看图起草。"""
+    import numpy as np
+    from app.fill import _compute_box_click_point
+
+    # 1. 构造 1150x750 模拟微信 4.x 朋友圈帧（与真机探针完全同构）
+    frame = np.full((750, 1150, 3), 250, dtype=np.uint8)
+    # 左侧选中「朋友圈」绿条 (x=81..300, y=80..127)
+    frame[80:128, 81:301] = (21, 172, 112)
+    # 顶部导航底线 y=79 & 上一条动态分隔线 y=170
+    frame[79, 301:1145] = (240, 240, 240)
+    frame[170, 340:1100] = (242, 242, 242)
+    # 动态内部放一块实心绿色风景照片（绝不能被误判成评论框！）
+    frame[210:330, 528:780] = (34, 180, 90)
+    # 目标 1px 微信绿空心聚焦评论框 (x=528..970, y=403..501)
+    green = (7, 193, 96)
+    frame[403, 528:971] = green
+    frame[501, 528:971] = green
+    frame[403:502, 528] = green
+    frame[403:502, 970] = green
+
+    nav = moments.find_moments_nav_bar(frame)
+    assert nav is not None and 78 <= nav[0] <= 84 and 78 <= nav[1] <= 82
+
+    # 后台失焦态：左侧高亮条从绿色褪为浅灰 (226,226,226) 时同样必须稳定识别
+    frame_inactive = frame.copy()
+    frame_inactive[80:128, 81:301] = (226, 226, 226)
+    nav_bg = moments.find_moments_nav_bar(frame_inactive)
+    assert nav_bg is not None and 78 <= nav_bg[0] <= 84 and 78 <= nav_bg[1] <= 82
+
+    cbox = moments.find_comment_box(frame, 301, 1145)
+    assert cbox is not None, "应当精准定位 1px 绿色空心评论框"
+    assert abs(cbox[0] - 528) <= 2 and abs(cbox[1] - 403) <= 2
+    assert abs(cbox[2] - 970) <= 2 and abs(cbox[3] - 501) <= 2
+
+    # 裁剪应停在上一条动态分隔线 y=170 下方，且底沿刚好止于评论框上方
+    bg = np.array([250, 250, 250], dtype=np.uint8)
+    crop, crect = moments.crop_moment_post(frame, cbox, 301, 1145, bg, header_y=80)
+    assert 170 <= crect[1] <= 176 and crect[3] <= 403
+    assert crop.shape[0] > 180 and crop.shape[1] > 400
+    jpg = moments.encode_jpeg_bytes(crop)
+    assert jpg[:2] == b"\xff\xd8" and len(jpg) > 200
+
+    # 评论框回填点击坐标必须落在左上文字区，远离右下角「发送」按钮 (922..948, 473..488)
+    cx, cy = _compute_box_click_point((100, 100, 1250, 850), cbox)
+    assert 100 + 528 + 20 <= cx <= 100 + 528 + 100
+    assert 100 + 403 + 15 <= cy <= 100 + 403 + 40
+
+    # 2. 验证 analyze_moment（支持看图透传与回复特定好友，以及纯文本无图模式）
+    seen = {}
+
+    def fake_cli(agent_id, system, turns, model=None, timeout=25, thinking=False, image_bytes=None):
+        seen["agent_id"] = agent_id
+        seen["system"] = system
+        seen["prompt"] = turns[0]
+        seen["has_img"] = bool(image_bytes)
+        return '["这光线拍得挺通透啊", "在哪拍的，周末也想去溜达", "可以啊这构图"]'
+
+    with patch.object(cli_agents, "chat", side_effect=fake_cli):
+        res = engine.analyze_moment(
+            ["林知夏", "海边日落", "5分钟前"],
+            image_bytes=jpg,
+            reply_to="周明远",
+            cli_agent="codex",
+        )
+    assert seen["has_img"] is True and "周明远" in seen["prompt"]
+    assert res["scene"] == "moments" and res["used_vision"] is True and len(res["candidates"]) == 3
+    print("[PASS] 朋友圈像素定位、单条裁剪、回填避让与多模态评论链路自测通过")
+
+
 if __name__ == "__main__":
     test_collector_and_custom_dir()
     test_window_no_input_overlap()
@@ -511,5 +581,6 @@ if __name__ == "__main__":
     test_cli_agents_and_group_bystander()
     test_single_instance_guard()
     test_packaging_fill_and_hygiene()
+    test_moments_detection_and_comment_pipeline()
     test_qt_ui_v2_smoke()
     print("=== 全部自测项通过 ===")

@@ -454,12 +454,13 @@ def _looks_like_complete_output(text: str) -> bool:
 
 
 def chat(agent_id: str, system: str, turns: list[str], model: str | None = None,
-         timeout: float = 25, thinking: bool = False) -> str:
-    """通过本地已登录的 CLI Agent 执行一次无黑框纯文本生成。
+         timeout: float = 25, thinking: bool = False,
+         image_bytes: bytes | None = None) -> str:
+    """通过本地已登录的 CLI Agent 执行一次无黑框纯文本/多模态生成。
 
-    - thinking=False 时对支持推理深度的 CLI（如 Codex）传低推理档位（--effort low）换取秒回；
-    - thinking=True 时传高推理档位（--effort high）深度推敲；
-    - Codex 使用 --ignore-user-config + system proxy + -o 实时监测输出文件，根治子进程占管道超时 bug。
+    - thinking=False 时对支持推理深度的 CLI（如 Codex / Claude）传低推理档位换取秒回；
+    - thinking=True 时传高推理档位深度推敲；
+    - Codex 支持通过 -i 附带单条朋友圈临时图看图，并在 finally 中立即销毁临时文件绝不留存。
     """
     if agent_id not in CLI_AGENTS:
         raise JevError(f"未知的 CLI Agent：{agent_id}")
@@ -479,6 +480,7 @@ def chat(agent_id: str, system: str, turns: list[str], model: str | None = None,
             import time as _time
 
             proc: subprocess.Popen | None = None
+            tmp_img_path: str | None = None
             try:
                 cmd = [
                     exe, "exec",
@@ -492,6 +494,19 @@ def chat(agent_id: str, system: str, turns: list[str], model: str | None = None,
                     "--effort", "high" if thinking else "low",
                     "--json",
                 ]
+                if image_bytes:
+                    fd, tmp_img_path = tempfile.mkstemp(prefix="jev_moment_", suffix=".jpg")
+                    try:
+                        with os.fdopen(fd, "wb") as img_f:
+                            img_f.write(image_bytes)
+                    except Exception:
+                        try:
+                            os.close(fd)
+                        except Exception:
+                            pass
+                        tmp_img_path = None
+                    if tmp_img_path:
+                        cmd += ["-i", tmp_img_path]
                 if model_str:
                     cmd += ["-m", model_str]
                 cmd.append("-")
@@ -594,6 +609,11 @@ def chat(agent_id: str, system: str, turns: list[str], model: str | None = None,
                                 pipe.close()
                         except Exception:
                             pass
+                if tmp_img_path:
+                    try:
+                        os.remove(tmp_img_path)
+                    except OSError:
+                        pass
 
         cli_env = _env_with_system_proxy()
         if agent_id == "claude":

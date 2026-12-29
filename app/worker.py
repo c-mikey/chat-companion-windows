@@ -8,9 +8,9 @@ import traceback
 
 import numpy as np
 
-from app import chatapps
+from app import chatapps, moments
 from app.capture import Capture, chat_area, unminimize
-from app.ocr import Reader, read_title, similar
+from app.ocr import Reader, _engine as ocr_engine, read_title, similar
 
 
 def _err(q):
@@ -43,6 +43,12 @@ def run(q, hwnd, enabled, debug_on, app_key=None):
     last_area = None  # 上次发给父进程的 4 元组，变了才再发一次
     last_host_theme = None  # 上次根据聊天窗底色亮度算出的主题（"light" | "dark"）
     warned = False  # 消息区识别失败是否已经报过，拖窗口时别每帧刷一条
+    # 微信 4.x 内嵌朋友圈识别状态（全程纯内存，零落盘）
+    in_moments = False
+    last_nav_crop = None
+    last_moment_sig = ""
+    last_moment_reply = None
+    last_moment_box = None
     while True:
         if not enabled.is_set():
             if cap is not None:
@@ -84,22 +90,90 @@ def run(q, hwnd, enabled, debug_on, app_key=None):
                     if rect != last_area:
                         q.put(("area", rect))
                         last_area = rect
-                    crop = full[y_pane:y0, x0:x1]  # 头部：会话名在这里
-                    if head is None or not np.array_equal(crop, head):  # 名字没动就别白跑一次 OCR
-                        head = crop
-                        name = read_title(crop, app)
-                        # OCR 抖一下（「小分队」↔「小分认」）不能分裂出一个新会话
-                        name = next((k for k in readers if similar(k, name)), name) if name else ""
-                        # ponytail: 认不出就沿用上次；开头就认不出给个占位名，总比把消息全丢了强
-                        name = name or title or "当前会话"
-                        if name != title:
-                            title = name
+
+                    # 微信 4.x 内嵌朋友圈模式检测：仅当左侧顶部绿条像素变化时才跑极小区域 OCR
+                    if app.key == "wechat":
+                        nav_rect = moments.find_moments_nav_bar(full)
+                        if nav_rect is None:
+                            if in_moments:
+                                in_moments = False
+                                last_nav_crop = None
+                                head = None
+                                if last_moment_sig:
+                                    last_moment_sig = ""
+                                    last_moment_reply = None
+                                    last_moment_box = None
+                                    q.put(("moment_close",))
+                        else:
+                            nx0, ny0, nx1, ny1 = nav_rect
+                            nav_crop = np.ascontiguousarray(full[ny0:ny1, nx0:nx1])
+                            if last_nav_crop is None or nav_crop.shape != last_nav_crop.shape or not np.array_equal(nav_crop, last_nav_crop):
+                                last_nav_crop = nav_crop
+                                was_moments = in_moments
+                                in_moments = moments.is_moments_nav_crop(nav_crop, ocr_engine(app))
+                                if was_moments and not in_moments:
+                                    head = None
+                                    if last_moment_sig:
+                                        last_moment_sig = ""
+                                        last_moment_reply = None
+                                        last_moment_box = None
+                                        q.put(("moment_close",))
+
+                    if in_moments:
+                        if title != "朋友圈":
+                            title = "朋友圈"
+                            head = None
                             q.put(("chat", title))
-                    reader = readers.setdefault(title, Reader(app))
-                    lines = reader.read(full[y0:y1, x0:x1], bg)
-                    new = reader.new_lines(lines)
-                    if new:
-                        q.put(("lines", title, new, rect))
+                        cbox = moments.find_comment_box(full, x0, x1)
+                        if cbox is not None:
+                            post_crop, _ = moments.crop_moment_post(
+                                full, cbox, x0, x1, bg, header_y=max(60, min(y0, 120))
+                            )
+                            img_sig = moments.post_fingerprint(post_crop)
+                            need_trigger = img_sig != last_moment_sig
+                            reply_to = last_moment_reply
+                            if need_trigger:
+                                reply_to = moments.detect_reply_target(full, cbox, ocr_engine(app))
+                            else:
+                                # 同一动态下仅当用户改点回复评论区另一位好友（出现新的非空「回复 XXX:」）才重算
+                                probe_reply = moments.detect_reply_target(full, cbox, ocr_engine(app))
+                                if probe_reply and probe_reply != last_moment_reply:
+                                    reply_to = probe_reply
+                                    need_trigger = True
+                            if need_trigger:
+                                last_moment_sig = img_sig
+                                last_moment_reply = reply_to
+                                last_moment_box = cbox
+                                ocr_lines = moments.extract_ocr_lines(post_crop, ocr_engine(app))
+                                jpeg_bytes = moments.encode_jpeg_bytes(post_crop)
+                                post_key = f"{img_sig}:{reply_to or ''}"
+                                q.put(("moment_open", post_key, cbox, reply_to, ocr_lines, jpeg_bytes, rect))
+                            elif cbox != last_moment_box:
+                                last_moment_box = cbox
+                                q.put(("moment_box", cbox))
+                        else:
+                            if last_moment_sig:
+                                last_moment_sig = ""
+                                last_moment_reply = None
+                                last_moment_box = None
+                                q.put(("moment_close",))
+                    else:
+                        crop = full[y_pane:y0, x0:x1]  # 头部：会话名在这里
+                        if head is None or not np.array_equal(crop, head):  # 名字没动就别白跑一次 OCR
+                            head = crop
+                            name = read_title(crop, app)
+                            # OCR 抖一下（「小分队」↔「小分认」）不能分裂出一个新会话
+                            name = next((k for k in readers if similar(k, name)), name) if name else ""
+                            # ponytail: 认不出就沿用上次；开头就认不出给个占位名，总比把消息全丢了强
+                            name = name or title or "当前会话"
+                            if name != title:
+                                title = name
+                                q.put(("chat", title))
+                        reader = readers.setdefault(title, Reader(app))
+                        lines = reader.read(full[y0:y1, x0:x1], bg)
+                        new = reader.new_lines(lines)
+                        if new:
+                            q.put(("lines", title, new, rect))
                 if debug_on.is_set():
                     q.put(("debug", _packet(full, area, title, reader, lines)))
         except Exception:

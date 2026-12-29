@@ -121,7 +121,8 @@ def main() -> int:
                      "check_update": True, "update_repo": "c-mikey/chat-companion-windows",
                      "collected_dir": settings.default_collected_dir(),
                      "glow_border": True, "group_noise_filter": True, "protect_pending_reply": True,
-                     "persona_learning": True, "connection_mode": "api", "cli_agent": "codex",
+                     "persona_learning": True, "moments_vision": True,
+                     "connection_mode": "api", "cli_agent": "codex",
                      "cli_model": "", "use_jev": True,
                      "debug_view": args.state == "debug", "theme": "light",
                      "sync_chats": [_CHAT], "muted_reply_chats": []}
@@ -135,7 +136,8 @@ def main() -> int:
                            update_repo_text=None, collected_dir_text=None, glow_border_on=None,
                            group_noise_filter_on=None, protect_pending_reply_on=None,
                            persona_learning_on=None, connection_mode_text=None,
-                           cli_agent_text=None, cli_model_text=None, use_jev_on=None):
+                           cli_agent_text=None, cli_model_text=None, use_jev_on=None,
+                           moments_vision_on=None):
         if relationship_text:
             demo_settings["relationship"] = relationship_text
         if context_n is not None:
@@ -157,6 +159,7 @@ def main() -> int:
                             ("glow_border", glow_border_on), ("group_noise_filter", group_noise_filter_on),
                             ("protect_pending_reply", protect_pending_reply_on),
                             ("persona_learning", persona_learning_on),
+                            ("moments_vision", moments_vision_on),
                             ("use_jev", use_jev_on)):
             if value is not None:
                 demo_settings[name] = bool(value)
@@ -201,6 +204,7 @@ def main() -> int:
         group_noise_filter=lambda: demo_settings["group_noise_filter"],
         protect_pending_reply=lambda: demo_settings["protect_pending_reply"],
         persona_learning=lambda: demo_settings["persona_learning"],
+        moments_vision=lambda: demo_settings["moments_vision"],
         connection_mode=lambda: demo_settings["connection_mode"],
         cli_agent=lambda: demo_settings["cli_agent"],
         cli_model=lambda: demo_settings["cli_model"],

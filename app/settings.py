@@ -115,6 +115,11 @@ def persona_learning() -> bool:
     return bool(_read("persona_learning", True))
 
 
+def moments_vision() -> bool:
+    """朋友圈评论看图模式：默认开（仅在用户主动点开评论框时传该条动态裁剪画面给自配模型）；关闭则仅用离线 OCR 文字。"""
+    return bool(_read("moments_vision", True))
+
+
 def connection_mode() -> str:
     """模型连接方式：'api'（API Key 直连）或 'cli'（主流大厂 CLI Agent 免 Key）。"""
     v = str(_read("connection_mode") or "api").strip().lower()
@@ -332,7 +337,8 @@ def save(relationship_text: str | None = None, context_n: int | None = None, *,
          connection_mode_text: str | None = None,
          cli_agent_text: str | None = None,
          cli_model_text: str | None = None,
-         use_jev_on: bool | None = None) -> None:
+         use_jev_on: bool | None = None,
+         moments_vision_on: bool | None = None) -> None:
     """每个参数为空/None = 保留当前值。两把 key 写进程环境 + HKCU\\Environment，不写任何文件。"""
     jev = jev_provider_text if jev_provider_text in JEV_PROVIDERS else jev_provider()
     draft = draft_provider_text if draft_provider_text in DRAFT_PROVIDERS else draft_provider()
@@ -386,6 +392,7 @@ def save(relationship_text: str | None = None, context_n: int | None = None, *,
         "group_noise_filter": flag(group_noise_filter_on, group_noise_filter),
         "protect_pending_reply": flag(protect_pending_reply_on, protect_pending_reply),
         "persona_learning": flag(persona_learning_on, persona_learning),
+        "moments_vision": flag(moments_vision_on, moments_vision),
         "connection_mode": mode_val,
         "cli_agent": keep(cli_agent_text, "cli_agent"),
         "cli_model": keep(cli_model_text, "cli_model"),

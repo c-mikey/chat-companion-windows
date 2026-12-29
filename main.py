@@ -17,13 +17,13 @@ from collections import deque
 
 from app import collector, persona, settings, single_instance, update, worker
 from app.capture import find_chat_hwnd
-from app.fill import fill
+from app.fill import fill, fill_box
 from app.i18n import T
 from app.overlay import Overlay
 from app.version import VERSION
 from core import cli_agents
 from core.draft import is_group_noise, style_sample_count
-from core.engine import analyze
+from core.engine import analyze, analyze_moment
 
 _GROUP_DEBOUNCE_SEC = 0.55
 _BUSY_WATCHDOG_SEC = 65.0
@@ -41,6 +41,7 @@ state = {
     "chat": "",
     "user_paused": False,
     "last_probe": 0.0,
+    "moment": None,  # {"key", "box", "reply_to", "ocr_lines", "jpeg"}
     "debounce": {},  # {title: (due_monotonic, rev)}
 }
 results = queue.Queue()
@@ -62,13 +63,17 @@ def target_of(title):
 def fill_reply(text):
     if state["hwnd"] is None:
         raise RuntimeError(T("未找到聊天窗口，请确认已经打开"))
+    cur_chat = ov.current_chat()
+    # 朋友圈模式：直接精准填入当前绿色评论文本框，绝不加 @ 前缀、绝不误触发送
+    if cur_chat == "朋友圈" and state.get("moment") and state["moment"].get("box"):
+        fill_box(state["hwnd"], state["moment"]["box"], text)
+        return
     if state["area"] is None:
         raise RuntimeError(T("输入区域尚不可用，请确认聊天窗口可见（不要最小化）"))
     if settings.reply_target() and ov.at_prefix_enabled():
-        target = target_of(ov.current_chat())
+        target = target_of(cur_chat)
         if target:
             text = f"@{target} " + text
-    cur_chat = ov.current_chat()
     if cur_chat:
         chat_of(cur_chat)["last_filled"] = text
     fill(state["hwnd"], state["area"], text)
@@ -167,7 +172,12 @@ def on_toggle_reply_mute(title, muted):
             ov.set_busy(False)
         return
 
-    # 重新开启该会话伴聊：优先展示未过时的缓存建议；否则若最新一条是对方消息，立刻起草
+    # 重新开启该会话伴聊：优先展示未过时的缓存建议；若当前在朋友圈且评论框正开着，立刻起草评论
+    if title == "朋友圈" and state.get("moment") and capture_on.is_set():
+        m = state["moment"]
+        chat["rev"] += 1
+        start_moment_analyze(m)
+        return
     if chat.get("result"):
         if title == ov.current_chat():
             ov.show(chat["result"])
@@ -206,6 +216,56 @@ def analyze_bg(msgs, title, revision, job_id, reply_to=None):
                      title, revision, job_id))
     except Exception as e:
         results.put(("err", f"{T('分析失败: ')}{e}", title, revision, job_id))
+
+
+def analyze_moment_bg(moment_info, revision, job_id):
+    use_cli = settings.connection_mode() == "cli"
+    cli_id = settings.cli_agent() if use_cli else None
+    img = moment_info.get("jpeg") if settings.moments_vision() else None
+    try:
+        res = analyze_moment(
+            moment_info.get("ocr_lines") or [],
+            image_bytes=img,
+            reply_to=moment_info.get("reply_to"),
+            model=(settings.cli_model() if use_cli else settings.draft_model()) or None,
+            provider=settings.draft_provider(),
+            base_url=settings.draft_base_url() or None,
+            style=settings.style(),
+            thinking=settings.thinking(),
+            extra_samples=persona.get_learned_samples(12),
+            persona_note=persona.build_prompt_block(),
+            cli_agent=cli_id,
+        )
+        results.put(("ok", res, "朋友圈", revision, job_id))
+    except Exception as e:
+        results.put(("err", f"评论生成失败: {e}", "朋友圈", revision, job_id))
+
+
+def start_moment_analyze(moment_info):
+    if settings.is_chat_reply_muted("朋友圈"):
+        return
+    if settings.connection_mode() == "cli":
+        aid = settings.cli_agent() or cli_agents.find_best_ready_agent()
+        if not aid:
+            ov.set_status("未检测到可用 CLI Agent，请在设置页安装或切回 API Key", "warning")
+            return
+        if not settings.cli_agent():
+            settings.save(cli_agent_text=aid)
+    else:
+        if not settings.has_llm_key():
+            ov.set_status(lambda name=settings.draft_provider_name():
+                          f"{T('起草来源 ')}{name}{T(' 没填密钥，去设置里补上')}", "warning")
+            return
+    state["job_id"] += 1
+    job_id = state["job_id"]
+    state["busy"] = True
+    state["busy_since"] = time.monotonic()
+    ov.set_busy(True)
+    threading.Thread(
+        target=analyze_moment_bg,
+        args=(dict(moment_info), chat_of("朋友圈")["rev"], job_id),
+        daemon=True,
+    ).start()
 
 
 def check_update_bg():
@@ -328,6 +388,7 @@ def drain():
         if kind == "dead":
             state["area"] = None
             state["hwnd"] = None
+            state["moment"] = None
             state["debounce"].clear()
             ov.set_host_hwnd(None)
             ov.set_host_area(None)
@@ -342,6 +403,46 @@ def drain():
                 child.terminate()
                 child.join()
                 child = None
+            continue
+        if kind == "moment_box":
+            if state.get("moment") is not None:
+                state["moment"]["box"] = msg[1]
+            continue
+        if kind == "moment_close":
+            state["moment"] = None
+            mc = chat_of("朋友圈")
+            mc["rev"] += 1
+            mc["result"] = None
+            if state["rerun"] and state["rerun"][0] == "朋友圈":
+                state["rerun"] = None
+            if ov.current_chat() == "朋友圈":
+                ov.invalidate_replies()
+                ov.set_busy(False)
+                ov.lyrics.hide()
+            continue
+        if kind == "moment_open":
+            _, post_key, cbox, reply_to, ocr_lines, jpeg_bytes, area = msg
+            state["area"] = area
+            ov.set_host_area(area)
+            state["moment"] = {
+                "key": post_key,
+                "box": cbox,
+                "reply_to": reply_to,
+                "ocr_lines": ocr_lines,
+                "jpeg": jpeg_bytes,
+            }
+            mc = chat_of("朋友圈")
+            mc["rev"] += 1
+            mc["result"] = None
+            if ov.current_chat() != "朋友圈":
+                ov.set_chat("朋友圈")
+            ov.invalidate_replies()
+            if not settings.is_chat_reply_muted("朋友圈"):
+                if state["busy"]:
+                    state["rerun"] = ("朋友圈", dict(state["moment"]))
+                    ov.set_busy(True)
+                else:
+                    start_moment_analyze(state["moment"])
             continue
         _, title, new, area = msg
         state["area"] = area
@@ -429,8 +530,11 @@ def tick():
             state["job_id"] += 1
             ov.log("[看门狗] 上次分析超过 65 秒未返回，已自动复位调度状态")
             if state["rerun"]:
-                (t, msgs), state["rerun"] = state["rerun"], None
-                start_analyze(t, msgs)
+                (t, payload), state["rerun"] = state["rerun"], None
+                if t == "朋友圈" and isinstance(payload, dict):
+                    start_moment_analyze(payload)
+                else:
+                    start_analyze(t, payload)
             else:
                 ov.set_busy(False)
                 ov.set_status("上次请求响应超时，已自动恢复；新消息到来后会继续伴聊。", "error")
@@ -453,9 +557,12 @@ def tick():
             state["busy"] = False
             state["busy_since"] = 0.0
             if state["rerun"]:
-                (t, msgs), state["rerun"] = state["rerun"], None
+                (t, payload), state["rerun"] = state["rerun"], None
                 if capture_on.is_set() and not settings.is_chat_reply_muted(t):
-                    start_analyze(t, msgs)
+                    if t == "朋友圈" and isinstance(payload, dict):
+                        start_moment_analyze(payload)
+                    else:
+                        start_analyze(t, payload)
                     continue
             if revision != chat_of(title)["rev"] or not capture_on.is_set() or settings.is_chat_reply_muted(title):
                 ov.set_busy(False)

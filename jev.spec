@@ -9,7 +9,7 @@ NAME = "chat-companion-windows"
 hiddenimports = [
     # spawn 出来的采集子进程按名字 import app.worker，再顺着它拉 capture/ocr；
     # 父进程这边 engine 也是运行时才走到，一并钉死，别指望静态分析都能扫出来
-    "app.worker", "app.capture", "app.chatapps", "app.ocr", "app.ocr_windows",
+    "app.worker", "app.capture", "app.chatapps", "app.moments", "app.ocr", "app.ocr_windows",
     "app.fill", "app.overlay", "app.settings", "app.settings_win",
     "app.collector", "app.persona", "app.single_instance", "app.window_track",
     "app.i18n", "app.version", "app.update", "app.debugwin",

@@ -270,6 +270,7 @@ def _check_settings_lists(ov):
         names = [f"产品协作会议 · 第 {i:03d} 组" for i in range(499)]
         long_name = "Team [X] " + "讨论组" * 30
         settings.save(sync_chats_list=names + [long_name], enabled_reply_chats_list=["读书会"],
+                      chat_relationships_map={long_name: "colleagues"},
                       muted_sync_chats_list=["静音群"], muted_reply_chats_list=["活动群"])
         ov.set_chat(long_name)
         ov.app.processEvents()
@@ -280,18 +281,30 @@ def _check_settings_lists(ov):
         ov.app.processEvents()
         view = sw.chatList
         assert view.isVisible() and not sw.listSearch.hasFocus()
+        assert sw.listTitle.text() == "已开启同步" and sw.listCount.text() == "500"
+        assert not sw.saveButton.isVisible() and not sw.pageTitle.isVisible()
         assert view.model().rowCount() == 500 and view.verticalScrollBar().maximum() > 0
         view.scrollToBottom()
         last = view.model().index(499, 0)
         assert view.viewport().rect().intersects(view.visualRect(last))
         assert last.data() == long_name and long_name in last.data(Qt.ToolTipRole)
+        assert "当前会话" in last.data(Qt.AccessibleTextRole) and "同事" in last.data(Qt.ToolTipRole)
+        assert view.model().index(0, 0).data(Qt.AccessibleTextRole) == names[0]
+        ov.set_chat(names[0])
+        assert "当前会话" not in last.data(Qt.AccessibleTextRole)
+        assert "当前会话" in view.model().index(0, 0).data(Qt.AccessibleTextRole)
         QTest.mouseClick(sw.listSearch, Qt.LeftButton)
         QTest.keyClicks(sw.listSearch, "team [x]")
         assert view.model().rowCount() == 1 and view.model().index(0, 0).data() == long_name
+        ov.app.processEvents()
+        assert sw.listCount.text() == "1 / 500"
+        assert view.viewport().height() == view.sizeHintForRow(0)
+        assert not view.grab().isNull()
         ov._set_chat_synced(long_name, False)
         assert sw.listEmpty.isVisible() and "499 个会话" in sw.syncListButton.count.text()
         QTest.keyClick(sw.listSearch, Qt.Key_Escape)
         assert sw.replyListButton.isVisible()
+        assert sw.pageTitle.isVisible() and sw.saveButton.isVisible()
         QTest.mouseClick(sw.replyListButton, Qt.LeftButton)
         assert not sw.listSearch.text() and view.model().index(0, 0).data() == "读书会"
         QTest.mouseClick(sw.listBack, Qt.LeftButton)
@@ -300,6 +313,7 @@ def _check_settings_lists(ov):
         assert sw.syncListButton.text() == "已关闭同步" and sw.replyListButton.text() == "已关闭伴聊"
         QTest.mouseClick(sw.replyListButton, Qt.LeftButton)
         assert view.model().index(0, 0).data() == "活动群"
+        assert sw.listTitle.text() == "已关闭伴聊" and sw.listCount.text() == "1"
         QTest.mouseClick(sw._nav_items[3], Qt.LeftButton)
         QTest.mouseClick(sw._nav_items[0], Qt.LeftButton)
         assert sw.syncListButton.isVisible() and not view.isVisible()

@@ -34,7 +34,7 @@ def analyze(messages: list, relationship: str, model: str | None = None,
             persona_note: str = "",
             on_partial=None,
             cli_agent: str | None = None,
-            use_jev: bool = True) -> dict:
+            use_jev: bool = True, cancelled=None) -> dict:
     """支持两种驱动：
     1. API Key 模式（支持极速并行 on_partial：DeepSeek 起草与 Jev 并行，1~2 秒先出结果）；
     2. CLI Agent 免 Key 模式（cli_agent 非空）：直接调用本地已登录的大厂 Agent CLI 一站式产出高质量 3 条候选；
@@ -136,7 +136,8 @@ def analyze(messages: list, relationship: str, model: str | None = None,
     questions = {} if (judged or is_group) else dict(JUDGE_QUESTIONS)
     if len(candidates) >= 2:
         questions.update(build_rank_question(candidates))
-    if questions:
+    # 已被更新的对话取代时，省去尚未发出的第二轮判断。主线程仍按任务 id 拒收旧结果。
+    if questions and not (cancelled and cancelled()):
         try:
             second = ask(state, questions, timeout=min(timeout, 12),
                          provider=jev_provider, model=jev_model)

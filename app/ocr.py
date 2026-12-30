@@ -106,11 +106,15 @@ def who_said(chat, box, app: ChatApp = DEFAULT):
     哪种底色算 "me" 由 app.is_me 决定（微信绿 / KakaoTalk 黄）。
     墨高 = 框里最长一段连续有字的行数（OCR 框对小字有固定 padding、还会蹭到上下行，不能拿框高比大小）。"""
     xs, ys = [p[0] for p in box], [p[1] for p in box]
-    reg = chat[int(min(ys)):int(max(ys)), int(min(xs)):int(max(xs))].astype(int)
+    reg = chat[int(min(ys)):int(max(ys)), int(min(xs)):int(max(xs))]
     if reg.size == 0:
         return None, None, 0
-    vals, cnt = np.unique(reg.reshape(-1, 3), axis=0, return_counts=True)
-    bg = vals[cnt.argmax()]
+    # RGB 按原字典序打包，众数并列时仍取最小颜色。计算通道差时保持有符号数。
+    rgb = reg.astype(np.int32)
+    packed = (rgb[..., 0] << 16) | (rgb[..., 1] << 8) | rgb[..., 2]
+    vals, cnt = np.unique(packed, return_counts=True)
+    color = int(vals[cnt.argmax()])
+    bg = np.array([color >> 16, (color >> 8) & 255, color & 255])
     if cnt.max() / reg.shape[0] / reg.shape[1] < 0.45:
         # 文字必须落在平底色上：WGC 帧是精确像素，气泡/面板里众数颜色占 0.56~0.82，
         # 头像/照片/表情包里只有 0.1~0.3——那是图片里的字（头像上的「借仲夏夜之梦」之类），不是消息。
@@ -128,6 +132,9 @@ def who_said(chat, box, app: ChatApp = DEFAULT):
 
 def similar(a, b):
     """同一段像素挪个位置 OCR 会抖（「傻逼了」↔「傻逼」、「不好意思」↔「不好竟思」），按相似度判同一条。"""
+    # 即使短串全部匹配也达不到 0.75 时，跳过逐字符比对。
+    if 8 * min(len(a), len(b)) < 3 * (len(a) + len(b)):
+        return False
     if a == b or difflib.SequenceMatcher(None, a, b).ratio() >= 0.75:
         return True
     return len(a) == len(b) >= 3 and sum(x != y for x, y in zip(a, b)) <= 1  # 短句错一个字
@@ -198,13 +205,25 @@ class Reader:
         本帧有已知行时只要已知行下方的：往上滚翻出来的旧消息在已知行上方，不算。
         本帧一行已知的都没有（大图把旧文字全顶出去了、切了聊天、滚远了）：全算，宁可多算不能漏。
         ponytail: 同一人连发两句一模一样的会吞一句——对触发分析无害。"""
-        known_y = [y for w, n, t, y in lines if self._seen(w, n, t)]
-        floor = max(known_y) if known_y else -1
-        new = [(w, n, t) for w, n, t, y in lines if y > floor and not self._seen(w, n, t)]
-        self.seen.extend((w, n, t) for w, n, t, _ in lines if not self._seen(w, n, t))
+        # 滚动后多数行完全相同。先精确查找，仅对其余行做一次原来的模糊判重。
+        exact = {(w, t) for w, _, t in self.seen}
+        unknown = []
+        floor = -1
+        for w, n, t, y in lines:
+            if (w, t) in exact or self._seen(w, t):
+                floor = max(floor, y)
+            else:
+                unknown.append((w, n, t, y))
+        new = [(w, n, t) for w, n, t, y in unknown if y > floor]
+        # 同一帧中的重复行仍全部上报，但历史中只记一次。
+        added = []
+        for w, n, t, _ in unknown:
+            if not any(w == prev and similar(text, t) for prev, _, text in added):
+                added.append((w, n, t))
+        self.seen.extend(added)
         del self.seen[:-self.SEEN_LIMIT]
         return new
 
-    def _seen(self, who, name, text):
+    def _seen(self, who, text):
         # 名字不参与判重：名字行滚出画面后同一条消息会从 her(LO) 变成 her，不能算新消息
         return any(w == who and similar(t, text) for w, _, t in self.seen)

@@ -4,7 +4,7 @@
 队列里收新消息 →
 ① 若当前会话开启「同步」，全量旁路落盘至自定义/默认目录的 <会话名>.jsonl（供 MIBO 读取，绝不丢噪点）；
 ② 若未对该会话静音回复建议且冒出新的对方消息：
-   - 群聊启用三道护栏：噪点过滤 → 1.4s 防抖合并 → 待发建议软刷新保护（不粗暴冲掉眼前合理文案）；
+   - 群聊启用三道护栏：噪点过滤 → 0.55s 防抖合并 → 待发建议软刷新保护（不粗暴冲掉眼前合理文案）；
 ③ 方案 D 歌词条给出 3 条候选 → 点一下填入，发送永远手动，静默期零调用。
 """
 import ctypes
@@ -14,6 +14,8 @@ import threading
 import time
 import traceback
 from collections import deque
+
+from PySide6.QtCore import QTimer
 
 from app import collector, persona, settings, single_instance, update, worker
 from app.capture import find_chat_hwnd
@@ -37,6 +39,9 @@ state = {
     "busy_since": 0.0,
     "job_id": 0,
     "rerun": None,
+    "retiring": None,  # 已被取代、等待网络收尾的任务 id，最多留一个
+    "cancel": None,
+    "active_title": None,
     "hwnd": None,
     "chat": "",
     "user_paused": False,
@@ -44,7 +49,8 @@ state = {
     "moment": None,  # {"key", "box", "reply_to", "ocr_lines", "jpeg"}
     "debounce": {},  # {title: (due_monotonic, rev)}
 }
-results = queue.Queue()
+inbox = queue.SimpleQueue()
+results = queue.SimpleQueue()
 update_result = queue.Queue()
 
 
@@ -122,6 +128,8 @@ def on_toggle_capture(on):
         capture_on.clear()
         state["debounce"].clear()
         state["rerun"] = None
+        if state["busy"]:
+            state["cancel"].set()
         return
     state["user_paused"] = False
     if child is None:
@@ -164,6 +172,8 @@ def on_toggle_reply_mute(title, muted):
         return
     chat = chat_of(title)
     if muted:
+        if title == state["active_title"]:
+            state["cancel"].set()
         state["debounce"].pop(title, None)
         if state["rerun"] and state["rerun"][0] == title:
             state["rerun"] = None
@@ -178,7 +188,7 @@ def on_toggle_reply_mute(title, muted):
     if title == "朋友圈" and state.get("moment") and capture_on.is_set():
         m = state["moment"]
         chat["rev"] += 1
-        start_moment_analyze(m)
+        request_analysis("朋友圈", m)
         return
     if chat.get("result"):
         if title == ov.current_chat():
@@ -187,12 +197,7 @@ def on_toggle_reply_mute(title, muted):
     msgs = list(chat["history"])
     if msgs and msgs[-1][0] == "her" and capture_on.is_set():
         chat["rev"] += 1
-        if state["busy"]:
-            state["rerun"] = (title, msgs)
-            if title == ov.current_chat():
-                ov.set_busy(True)
-        else:
-            start_analyze(title, msgs)
+        request_analysis(title, msgs)
 
 
 def on_name_corrected(old, new):
@@ -209,6 +214,8 @@ def on_name_corrected(old, new):
         state["debounce"].pop(name, None)
     if state["rerun"] and state["rerun"][0] in (old, new):
         state["rerun"] = None
+    if state["active_title"] in (old, new):
+        state["cancel"].set()
     if state["chat"] == old:
         state["chat"] = new
 
@@ -220,11 +227,7 @@ def on_relationship_change(title, _rel):
     if title == "朋友圈":
         if state.get("moment"):
             chat_of("朋友圈")["rev"] += 1
-            if state["busy"]:
-                state["rerun"] = ("朋友圈", dict(state["moment"]))
-                ov.set_busy(True)
-            else:
-                start_moment_analyze(state["moment"])
+            request_analysis("朋友圈", state["moment"])
         return
     chat = chat_of(title)
     msgs = list(chat["history"])
@@ -233,37 +236,47 @@ def on_relationship_change(title, _rel):
     # 仅在最后一条是对方消息，或界面正展示着旧建议时立刻按新关系刷新
     if msgs[-1][0] == "her" or ov.has_active_suggestions():
         chat["rev"] += 1
-        if state["busy"]:
-            state["rerun"] = (title, msgs)
-            if title == ov.current_chat():
-                ov.set_busy(True)
-        else:
-            start_analyze(title, msgs)
+        request_analysis(title, msgs)
 
 
-def analyze_bg(msgs, title, revision, job_id, reply_to=None):
+def _post(channel, msg):
+    channel.put(msg)
+    try:
+        QTimer.singleShot(0, ov.app, pump)
+    except (RuntimeError, TypeError):
+        # 旧版 Qt 没有带上下文的重载。界面存活时 tick 仍会消费队列。
+        pass
+
+
+def relay_messages():
+    """阻塞等待采集子进程。只在 Qt 主线程读写会话状态。"""
+    while True:
+        msg = q.get()
+        if msg is None:
+            return
+        _post(inbox, msg)
+
+
+def analyze_bg(msgs, title, revision, job_id, reply_to, cancel):
     def _on_partial(partial_r):
-        results.put(("partial", partial_r, title, revision, job_id))
+        _post(results, ("partial", partial_r, title, revision, job_id))
 
     use_cli = settings.connection_mode() == "cli"
     cli_id = settings.cli_agent() if use_cli else None
     try:
-        results.put(("ok", analyze(msgs, settings.relationship_for(title), context=settings.context(),
-                                   model=(settings.cli_model() if use_cli else settings.draft_model()) or None,
-                                   provider=settings.draft_provider(),
-                                   base_url=settings.draft_base_url() or None,
-                                   reply_to=reply_to, style=settings.style(),
-                                   thinking=settings.thinking(),
-                                   jev_provider=settings.jev_provider(),
-                                   jev_model=settings.jev_model() or None,
-                                   extra_samples=persona.get_learned_samples(12),
-                                   persona_note=persona.build_prompt_block(),
-                                   on_partial=_on_partial,
-                                   cli_agent=cli_id,
-                                   use_jev=settings.use_jev() and settings.has_jev_key()),
-                     title, revision, job_id))
+        res = analyze(
+            msgs, settings.relationship_for(title), context=settings.context(),
+            model=(settings.cli_model() if use_cli else settings.draft_model()) or None,
+            provider=settings.draft_provider(), base_url=settings.draft_base_url() or None,
+            reply_to=reply_to, style=settings.style(), thinking=settings.thinking(),
+            jev_provider=settings.jev_provider(), jev_model=settings.jev_model() or None,
+            extra_samples=persona.get_learned_samples(12), persona_note=persona.build_prompt_block(),
+            on_partial=_on_partial, cancelled=cancel.is_set, cli_agent=cli_id,
+            use_jev=settings.use_jev() and settings.has_jev_key(),
+        )
+        _post(results, ("ok", res, title, revision, job_id))
     except Exception as e:
-        results.put(("err", f"{T('分析失败: ')}{e}", title, revision, job_id))
+        _post(results, ("err", f"{T('分析失败: ')}{e}", title, revision, job_id))
 
 
 def analyze_moment_bg(moment_info, revision, job_id):
@@ -285,36 +298,9 @@ def analyze_moment_bg(moment_info, revision, job_id):
             persona_note=persona.build_prompt_block(),
             cli_agent=cli_id,
         )
-        results.put(("ok", res, "朋友圈", revision, job_id))
+        _post(results, ("ok", res, "朋友圈", revision, job_id))
     except Exception as e:
-        results.put(("err", f"评论生成失败: {e}", "朋友圈", revision, job_id))
-
-
-def start_moment_analyze(moment_info):
-    if settings.is_chat_reply_muted("朋友圈"):
-        return
-    if settings.connection_mode() == "cli":
-        aid = settings.cli_agent() or cli_agents.find_best_ready_agent()
-        if not aid:
-            ov.set_status("未检测到可用 CLI Agent，请在设置页安装或切回 API Key", "warning")
-            return
-        if not settings.cli_agent():
-            settings.save(cli_agent_text=aid)
-    else:
-        if not settings.has_llm_key():
-            ov.set_status(lambda name=settings.draft_provider_name():
-                          f"{T('起草来源 ')}{name}{T(' 没填密钥，去设置里补上')}", "warning")
-            return
-    state["job_id"] += 1
-    job_id = state["job_id"]
-    state["busy"] = True
-    state["busy_since"] = time.monotonic()
-    ov.set_busy(True)
-    threading.Thread(
-        target=analyze_moment_bg,
-        args=(dict(moment_info), chat_of("朋友圈")["rev"], job_id),
-        daemon=True,
-    ).start()
+        _post(results, ("err", f"评论生成失败: {e}", "朋友圈", revision, job_id))
 
 
 def check_update_bg():
@@ -323,8 +309,17 @@ def check_update_bg():
         update_result.put(r)
 
 
-def start_analyze(title, msgs):
-    if settings.is_chat_reply_muted(title):
+def request_analysis(title, payload):
+    """优先起草新消息。最多两个在途任务，满时只保留最新一份完整上下文。"""
+    if not capture_on.is_set() or settings.is_chat_reply_muted(title):
+        return
+    state["debounce"].pop(title, None)
+    if state["busy"] and state["retiring"] is not None:
+        state["rerun"] = (title, payload, chat_of(title)["rev"])
+        if title == state["active_title"]:
+            state["cancel"].set()
+        if title == ov.current_chat():
+            ov.set_busy(True)
         return
     if settings.connection_mode() == "cli":
         aid = settings.cli_agent() or cli_agents.find_best_ready_agent()
@@ -338,16 +333,32 @@ def start_analyze(title, msgs):
             ov.set_status(lambda name=settings.draft_provider_name():
                           f"{T('起草来源 ')}{name}{T(' 没填密钥，去设置里补上')}", "warning")
             return
-    state["debounce"].pop(title, None)
     ov.set_pending_refresh(False)
+    if state["busy"]:
+        state["retiring"] = state["job_id"]
+        state["cancel"].set()
+    state["cancel"] = threading.Event()
+    state["active_title"] = title
     state["job_id"] += 1
     job_id = state["job_id"]
     state["busy"] = True
     state["busy_since"] = time.monotonic()
     ov.set_busy(True)
-    reply_to = target_of(title) if settings.reply_target() else None
-    threading.Thread(target=analyze_bg, args=(msgs, title, chat_of(title)["rev"], job_id, reply_to),
-                     daemon=True).start()
+    revision = chat_of(title)["rev"]
+    if title == "朋友圈":
+        target, args = analyze_moment_bg, (dict(payload), revision, job_id)
+    else:
+        reply_to = target_of(title) if settings.reply_target() else None
+        target, args = analyze_bg, (payload, title, revision, job_id, reply_to, state["cancel"])
+    threading.Thread(target=target, args=args, daemon=True).start()
+
+
+def _run_queued():
+    pending, state["rerun"] = state["rerun"], None
+    if pending:
+        title, payload, revision = pending
+        if title in chats and chats[title]["rev"] == revision:
+            request_analysis(title, payload)
 
 
 def on_manual_refresh(title):
@@ -358,11 +369,7 @@ def on_manual_refresh(title):
     msgs = list(chat["history"])
     if not any(m[0] == "her" for m in msgs):
         return
-    if state["busy"]:
-        state["rerun"] = (title, msgs)
-        ov.set_busy(True)
-    else:
-        start_analyze(title, msgs)
+    request_analysis(title, msgs)
 
 
 def on_target_change(title, name):
@@ -371,11 +378,7 @@ def on_target_change(title, name):
     msgs = list(chat["history"])
     if not any(m[0] == "her" for m in msgs):
         return
-    if state["busy"]:
-        state["rerun"] = (title, msgs)
-        ov.set_busy(True)
-    else:
-        start_analyze(title, msgs)
+    request_analysis(title, msgs)
 
 
 def _flush_debounced():
@@ -392,11 +395,7 @@ def _flush_debounced():
         msgs = list(chat["history"])
         if not msgs or msgs[-1][0] != "her":
             continue
-        if state["busy"]:
-            state["rerun"] = (title, msgs)
-            ov.set_busy(True)
-        else:
-            start_analyze(title, msgs)
+        request_analysis(title, msgs)
 
 
 def drain():
@@ -404,7 +403,7 @@ def drain():
     global child
     while True:
         try:
-            msg = q.get_nowait()
+            msg = inbox.get_nowait()
         except queue.Empty:
             return
         kind = msg[0]
@@ -446,6 +445,8 @@ def drain():
             for c in chats.values():
                 c["rev"] += 1
             state["rerun"] = None
+            if state["busy"]:
+                state["cancel"].set()
             ov.invalidate_replies()
             ov.set_busy(False)
             ov.set_capture(False, msg[1])
@@ -460,6 +461,8 @@ def drain():
                 state["moment"]["box"] = msg[1]
             continue
         if kind == "moment_close":
+            if state["active_title"] == "朋友圈":
+                state["cancel"].set()
             state["moment"] = None
             mc = chat_of("朋友圈")
             mc["rev"] += 1
@@ -489,11 +492,7 @@ def drain():
                 ov.set_chat("朋友圈")
             ov.invalidate_replies()
             if not settings.is_chat_reply_muted("朋友圈"):
-                if state["busy"]:
-                    state["rerun"] = ("朋友圈", dict(state["moment"]))
-                    ov.set_busy(True)
-                else:
-                    start_moment_analyze(state["moment"])
+                request_analysis("朋友圈", state["moment"])
             continue
         _, title, new, area = msg
         title = settings.conversation_name(title)
@@ -533,7 +532,11 @@ def drain():
             # 己方回复后取消防抖、清除待发保护，静默淡出建议条
             chat["rev"] += 1
             state["debounce"].pop(title, None)
-            state["rerun"] = None
+            if state["rerun"] and state["rerun"][0] == title:
+                state["rerun"] = None
+            if state["active_title"] == title:
+                state["cancel"].set()
+            chat["result"] = None
             ov.set_pending_refresh(False)
             ov.set_busy(False)
             ov.set_status("你已回复，等待对方的新消息")
@@ -557,22 +560,24 @@ def drain():
             continue
 
         chat["rev"] += 1
+        chat["result"] = None
         if title == ov.current_chat():
             ov.invalidate_replies()
 
-        # 护栏 3：群聊 1.4s 防抖合并连发消息；单聊仍即时触发
+        # 护栏 3：群聊 0.55s 防抖合并连发消息；单聊仍即时触发
         if is_group:
             state["debounce"][title] = (time.monotonic() + _GROUP_DEBOUNCE_SEC, chat["rev"])
         else:
             msgs = list(chat["history"])
-            if state["busy"]:
-                state["rerun"] = (title, msgs)
-                ov.set_busy(True)
-            else:
-                start_analyze(title, msgs)
+            request_analysis(title, msgs)
 
 
 def tick():
+    pump()
+    ov.after(50, tick)
+
+
+def pump():
     try:
         drain()
         _try_auto_attach()
@@ -582,14 +587,11 @@ def tick():
             state["busy"] = False
             state["busy_since"] = 0.0
             state["job_id"] += 1
+            state["active_title"] = None
             ov.log("[看门狗] 上次分析超过 65 秒未返回，已自动复位调度状态")
-            if state["rerun"]:
-                (t, payload), state["rerun"] = state["rerun"], None
-                if t == "朋友圈" and isinstance(payload, dict):
-                    start_moment_analyze(payload)
-                else:
-                    start_analyze(t, payload)
-            else:
+            state["cancel"].set()
+            _run_queued()
+            if not state["busy"]:
                 ov.set_busy(False)
                 ov.set_status("上次请求响应超时，已自动恢复；新消息到来后会继续伴聊。", "error")
         while not update_result.empty():
@@ -597,11 +599,15 @@ def tick():
             ov.set_update(latest, url)
         while not results.empty():
             kind, r, title, revision, job_id = results.get()
+            if job_id == state["retiring"] and kind != "partial":
+                state["retiring"] = None
+                _run_queued()
+                continue
             if job_id != state["job_id"]:
                 continue  # 已被看门狗或新任务取代的陈旧回调直接丢弃
             if kind == "partial":
-                # 极速首稿（~1秒出结果）：若会话还没过期且伴聊仍开着，立刻展示给用户点选，后台继续完成排序
-                if (title in chats and revision == chats[title]["rev"]
+                # 仍然有效的首稿可直接点选，后台继续完成排序。
+                if (not state["cancel"].is_set() and title in chats and revision == chats[title]["rev"]
                         and capture_on.is_set()
                         and not settings.is_chat_reply_muted(title)):
                     chat_of(title)["result"] = r
@@ -610,15 +616,11 @@ def tick():
                 continue
             state["busy"] = False
             state["busy_since"] = 0.0
-            if state["rerun"]:
-                (t, payload), state["rerun"] = state["rerun"], None
-                if capture_on.is_set() and not settings.is_chat_reply_muted(t):
-                    if t == "朋友圈" and isinstance(payload, dict):
-                        start_moment_analyze(payload)
-                    else:
-                        start_analyze(t, payload)
-                    continue
-            if (title not in chats or revision != chats[title]["rev"]
+            state["active_title"] = None
+            _run_queued()
+            if state["busy"]:
+                continue
+            if (state["cancel"].is_set() or title not in chats or revision != chats[title]["rev"]
                     or not capture_on.is_set() or settings.is_chat_reply_muted(title)):
                 ov.set_busy(False)
                 continue
@@ -637,7 +639,6 @@ def tick():
                 ov.log(r)
     except Exception:
         traceback.print_exc()
-    ov.after(50, tick)
 
 
 if __name__ == "__main__":
@@ -665,6 +666,8 @@ if __name__ == "__main__":
     else:
         capture_on.set()
         child = spawn_worker()
+    relay = threading.Thread(target=relay_messages, daemon=True)
+    relay.start()
     if settings.debug_view():
         set_debug(True)
     ready_cli = settings.connection_mode() == "cli" and bool(settings.cli_agent() or cli_agents.find_best_ready_agent())
@@ -679,4 +682,7 @@ if __name__ == "__main__":
     finally:
         if child is not None:
             child.terminate()
+        q.cancel_join_thread()
+        q.put(None)
+        relay.join(timeout=0.3)
         single_instance.release_single_instance()

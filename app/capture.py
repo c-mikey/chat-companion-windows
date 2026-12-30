@@ -93,15 +93,19 @@ def chat_area(full, header_h=_HEADER_HEIGHT):
     right = full[::8, W // 2::8].reshape(-1, 3)
     vals, cnt = np.unique(right, axis=0, return_counts=True)
     bg = vals[cnt.argmax()]
-    isbg = np.abs(full.astype(int) - bg).sum(-1) <= 6
+    red = np.abs(np.subtract(full[:, :, 0], bg[0], dtype=np.int16))
+    green = np.abs(np.subtract(full[:, :, 1], bg[1], dtype=np.int16))
+    blue = np.abs(np.subtract(full[:, :, 2], bg[2], dtype=np.int16))
+    isbg = red + green + blue <= 6
     col = isbg[H // 4: H * 3 // 4].mean(0)
     x0 = int(np.argmax(col > 0.3))
     x1 = W - int(np.argmax(col[::-1] > 0.3))
     row = isbg[:, x0:x1].mean(1)
     y0 = int(np.argmax(row > 0.9))
     y1 = H - int(np.argmax(row[::-1] > 0.9))
-    band = full[y0:y1, x0:x1].astype(int)
-    seps = y0 + np.where((band.std(axis=(1, 2)) < 4) & (row[y0:y1] < 0.1))[0]
+    candidates = y0 + np.flatnonzero(row[y0:y1] < 0.1)
+    band = full[candidates, x0:x1].astype(int)
+    seps = candidates[band.std(axis=(1, 2)) < 4]
     seps = [int(s) for i, s in enumerate(seps) if i == 0 or s - seps[i - 1] > 3]
     below = [s for s in seps if s > y0 + 0.45 * (y1 - y0)]
     y_in = below[0] if below else y1
@@ -122,7 +126,7 @@ class Capture:
         self.settle, self.max_wait = settle, max_wait
         self.shape = self.area = self._last_frame = self.pending = None
         self.t = self.t0 = 0.0
-        self._pending_lock = threading.Lock()
+        self._pending_ready = threading.Condition()
         # Win11 (build >= 22000) 支持关闭系统自带的粗黄框（draw_border=False），
         # 改由我们自绘纤细的蓝紫渐变微光边框；Win10 2004 以下自动回退 None，绝不抛错。
         win_build = getattr(sys.getwindowsversion(), "build", 0) if sys.platform == "win32" else 0
@@ -155,11 +159,12 @@ class Capture:
             or not np.array_equal(full[title], previous[title])
             or not np.array_equal(full[chat], previous[chat])
         )
-        with self._pending_lock:
+        with self._pending_ready:
             if changed:
                 self.t = time.perf_counter()
                 if self.pending is None:
                     self.t0 = self.t
+                    self._pending_ready.notify()
             if changed or self.pending is not None:
                 self.pending = full
 
@@ -168,7 +173,7 @@ class Capture:
 
     def settled(self):
         """停稳了就返回整帧，否则 None。"""
-        with self._pending_lock:
+        with self._pending_ready:
             if self.pending is None:
                 return None
             now = time.perf_counter()
@@ -176,6 +181,19 @@ class Capture:
                 return None
             full, self.pending = self.pending, None
             return full
+
+    def wait_for_settle(self, timeout=0.05):
+        """等停稳截止时刻，同时定期检查窗口和暂停状态。"""
+        until = time.perf_counter() + timeout
+        with self._pending_ready:
+            while True:
+                deadline = until
+                if self.pending is not None:
+                    deadline = min(deadline, self.t + self.settle, self.t0 + self.max_wait)
+                remaining = deadline - time.perf_counter()
+                if remaining <= 0:
+                    return
+                self._pending_ready.wait(remaining)
 
     def alive(self):
         return not self.ctl.is_finished()

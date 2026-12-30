@@ -200,7 +200,9 @@ def run(q, hwnd, enabled, debug_on, app_key=None):
                     q.put(("debug", _packet(full, area, title, reader, lines)))
         except Exception:
             _err(q)  # 一帧出错不退出
-        time.sleep(0.05)
+            time.sleep(0.05)
+        else:
+            cap.wait_for_settle()
     q.put(("dead", "采集停了（聊天窗口关了？）"))
     try:
         cap.wait()  # 采集线程若是报错死的，这里把错抛出来

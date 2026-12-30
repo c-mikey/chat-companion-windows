@@ -6,6 +6,8 @@
 """
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 import shutil
 import subprocess
@@ -14,11 +16,16 @@ import tempfile
 import threading
 import time
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Callable
 
 from core.jev_client import JevError
 
 _CREATE_NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0
+
+# 当前已核实的 npm codex.cmd 和 Codex 0.180.0 的 bin/codex.js 启动器。
+_CODEX_NPM_SHIM_SHA256 = "c54db6755e710c39703f7c37512f9e35ed41042d8080558d2b84b8d2694323c3"
+_CODEX_NPM_LAUNCHER_SHA256 = "f9b71b1aa583ce0044f5b064997068db96696706e1922eff0dd071e25d9e6004"
 
 
 def _parse_proxy_server(raw: str) -> tuple[str | None, str | None]:
@@ -205,6 +212,91 @@ def resolve_executable(cmd: str) -> str | None:
     return None
 
 
+def _is_windows_x64_executable(path: Path) -> bool:
+    with path.open("rb") as binary:
+        header = binary.read(64)
+        if len(header) != 64 or header[:2] != b"MZ":
+            return False
+        binary.seek(int.from_bytes(header[60:], "little"))
+        return binary.read(6) == b"PE\0\0\x64\x86"
+
+
+def _codex_npm_launch(exe: str, env: dict[str, str], cwd: str) -> tuple[str, dict[str, str]]:
+    """仅在默认的 Windows 用户 npm 安装中直启其已核实的 x64 Codex。"""
+    fallback = (exe, env)
+    if sys.platform != "win32" or any(env.get(key) for key in (
+        "NODE_OPTIONS", "NODE_PATH", "NPM_CONFIG_USER_AGENT", "NPM_EXECPATH",
+    )):
+        return fallback
+
+    try:
+        npm_dir = Path.home() / "AppData" / "Roaming" / "npm"
+        if Path(exe) != npm_dir / "codex.cmd":
+            return fallback
+
+        # npm 的 cmd 包装器在没有同目录的 node.exe 时会在 cwd 和 PATH 找 Node。
+        path_env = env.get("PATH", "")
+        if any(not Path(folder).is_absolute() for folder in path_env.split(os.pathsep)):
+            return fallback
+        shims = env.get("PATHEXT", ".COM;.EXE;.BAT;.CMD").split(";")
+        if (npm_dir / "node.exe").exists() or any(
+            (Path(cwd) / f"node{suffix}").is_file() for suffix in {"", ".EXE", *shims}
+        ):
+            return fallback
+        node = Path(shutil.which("node", path=path_env) or "")
+        program_files = env.get("PROGRAMFILES")
+        if not program_files or node != Path(program_files) / "nodejs" / "node.exe":
+            return fallback
+        if node.resolve(strict=True) != node or not _is_windows_x64_executable(node):
+            return fallback
+
+        package = npm_dir / "node_modules" / "@openai" / "codex"
+        if any(
+            parent.name == "packages" or (parent / "node_modules" / ".modules.yaml").exists()
+            for parent in (package, *package.parents)
+        ):
+            return fallback
+
+        entrypoint = package / "bin" / "codex.js"
+        manifest = package / "package.json"
+        platform_name = "@openai/codex-win32-x64"
+        platform_pkg = package / "node_modules" / "@openai" / "codex-win32-x64"
+        platform_manifest = platform_pkg / "package.json"
+        native = platform_pkg / "vendor" / "x86_64-pc-windows-msvc" / "bin" / "codex.exe"
+        for path in (Path(exe), entrypoint, manifest, platform_manifest, native):
+            if path.resolve(strict=True) != path:
+                return fallback
+
+        if hashlib.sha256(Path(exe).read_bytes()).hexdigest() != _CODEX_NPM_SHIM_SHA256:
+            return fallback
+        if hashlib.sha256(entrypoint.read_bytes()).hexdigest() != _CODEX_NPM_LAUNCHER_SHA256:
+            return fallback
+        main = json.loads(manifest.read_text(encoding="utf-8"))
+        installed = json.loads(platform_manifest.read_text(encoding="utf-8"))
+        native_version = f"{main['version']}-win32-x64"
+        if (
+            main["name"] != "@openai/codex"
+            or main["bin"]["codex"] != "bin/codex.js"
+            or main["optionalDependencies"][platform_name] != f"npm:@openai/codex@{native_version}"
+            or installed["name"] != main["name"]
+            or installed["version"] != native_version
+            or installed["os"] != ["win32"]
+            or installed["cpu"] != ["x64"]
+            or not _is_windows_x64_executable(native)
+        ):
+            return fallback
+    except (OSError, RuntimeError, ValueError, KeyError, TypeError):
+        return fallback
+
+    # 与已核实的 Windows Codex npm 启动器使用相同的进程环境。
+    native_env = dict(env)
+    for key in ("CODEX_MANAGED_BY_BUN", "CODEX_MANAGED_BY_PNPM", "CODEX_MANAGED_BY_VITE_PLUS",
+                "OSC7577_TOKEN", "PROGRAM_RESUME_TOKEN"):
+        native_env.pop(key, None)
+    native_env.update(CODEX_MANAGED_BY_NPM="1", CODEX_MANAGED_PACKAGE_ROOT=str(package))
+    return str(native), native_env
+
+
 def _has_auth(spec: CliAgentSpec) -> bool:
     home = os.path.expanduser("~")
     appdata = os.environ.get("APPDATA", "")
@@ -356,6 +448,18 @@ def _kill_proc_tree(proc: subprocess.Popen, *, force: bool = False) -> None:
             pass
 
 
+def _finish_codex(proc: subprocess.Popen) -> None:
+    """纯文本结果交给界面后回收进程。输出管道由各自的读取线程在 EOF 关闭。"""
+    try:
+        proc.wait(timeout=0.05)
+    except subprocess.TimeoutExpired:
+        _kill_proc_tree(proc)
+        try:
+            proc.wait(timeout=1)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+
+
 def _run_cli_process(
     cmd: list[str],
     *,
@@ -445,7 +549,6 @@ def _looks_like_complete_output(text: str) -> bool:
         s = "\n".join(lines).strip()
     if s.startswith("[") and s.endswith("]"):
         try:
-            import json
             val = json.loads(s)
             return isinstance(val, list) and len(val) > 0
         except Exception:
@@ -474,16 +577,19 @@ def chat(agent_id: str, system: str, turns: list[str], model: str | None = None,
 
     try:
         if agent_id == "codex":
-            import json as _json
             import queue as _queue
             import threading as _threading
             import time as _time
 
             proc: subprocess.Popen | None = None
             tmp_img_path: str | None = None
+            cleanup_started = False
             try:
+                cwd = tempfile.gettempdir()
+                cli_env = _env_with_system_proxy()
+                launch_exe, launch_env = _codex_npm_launch(exe, cli_env, cwd)
                 cmd = [
-                    exe, "exec",
+                    launch_exe, "exec",
                     "--ignore-user-config",
                     "-c", "features.respect_system_proxy=true",
                     "-c", 'approval_policy="never"',
@@ -510,15 +616,15 @@ def chat(agent_id: str, system: str, turns: list[str], model: str | None = None,
                 if model_str:
                     cmd += ["-m", model_str]
                 cmd.append("-")
-                proc = subprocess.Popen(
-                    cmd,
-                    stdin=subprocess.PIPE,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    cwd=tempfile.gettempdir(),
-                    env=_env_with_system_proxy(),
-                    creationflags=_CREATE_NO_WINDOW,
-                )
+                pipes = dict(stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                             cwd=cwd, creationflags=_CREATE_NO_WINDOW)
+                try:
+                    proc = subprocess.Popen(cmd, env=launch_env, **pipes)
+                except OSError:
+                    if launch_exe == exe:
+                        raise
+                    # 只在进程尚未启动时回退，避免重复提交同一请求。
+                    proc = subprocess.Popen([exe, *cmd[1:]], env=cli_env, **pipes)
                 try:
                     if proc.stdin is not None:
                         proc.stdin.write(prompt.encode("utf-8"))
@@ -532,8 +638,9 @@ def chat(agent_id: str, system: str, turns: list[str], model: str | None = None,
                 def _pump_out():
                     try:
                         assert proc is not None and proc.stdout is not None
-                        for raw in proc.stdout:
-                            out_q.put(raw.decode("utf-8", errors="replace").strip())
+                        with proc.stdout as stream:
+                            for raw in stream:
+                                out_q.put(raw.decode("utf-8", errors="replace").strip())
                     except Exception:
                         pass
                     finally:
@@ -542,12 +649,13 @@ def chat(agent_id: str, system: str, turns: list[str], model: str | None = None,
                 def _pump_err():
                     try:
                         assert proc is not None and proc.stderr is not None
-                        for raw in proc.stderr:
-                            ln = raw.decode("utf-8", errors="replace").strip()
-                            if ln:
-                                err_tail.append(ln)
-                                if len(err_tail) > 12:
-                                    err_tail.pop(0)
+                        with proc.stderr as stream:
+                            for raw in stream:
+                                ln = raw.decode("utf-8", errors="replace").strip()
+                                if ln:
+                                    err_tail.append(ln)
+                                    if len(err_tail) > 12:
+                                        err_tail.pop(0)
                     except Exception:
                         pass
 
@@ -572,7 +680,7 @@ def chat(agent_id: str, system: str, turns: list[str], model: str | None = None,
                     if not line:
                         continue
                     try:
-                        ev = _json.loads(line)
+                        ev = json.loads(line)
                     except Exception:
                         raw_fallback.append(line)
                         continue
@@ -599,9 +707,16 @@ def chat(agent_id: str, system: str, turns: list[str], model: str | None = None,
                         tail = err_tail[-1][:160] if err_tail else str(proc.returncode)
                         raise JevError(f"Codex CLI 调用失败：{tail}")
                     raise JevError(f"Codex CLI 响应超时（>{int(effective_timeout)}s）")
+                if not tmp_img_path and proc.poll() is None:
+                    # 非守护线程保证正常退出时完成回收。传图仍同步清理，避免留下临时图片。
+                    try:
+                        threading.Thread(target=_finish_codex, args=(proc,), daemon=False).start()
+                        cleanup_started = True
+                    except RuntimeError:
+                        pass  # 解释器正在退出，走原来的同步清理
                 return text
             finally:
-                if proc is not None:
+                if proc is not None and not cleanup_started:
                     _kill_proc_tree(proc)
                     for pipe in (proc.stdout, proc.stderr):
                         try:

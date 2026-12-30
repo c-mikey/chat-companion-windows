@@ -584,7 +584,7 @@ class _ChatHeading(QLabel):
         self._title = ""
 
     def set_chat(self, name: str):
-        self._title = f"当前会话：{name or '尚未识别'}"
+        self._title = f"当前会话：{name}" if name else "当前未打开对话"
         self.setToolTip(f"<qt>{escape(self._title)}</qt>")
         self._elide()
 
@@ -1090,7 +1090,7 @@ class SettingsWindow(QWidget):
     def _refresh_chat_details(self):
         if self._active_list:
             model = self._active_list.names
-            current = self.owner.current_chat()
+            current = self._current_conversation()
             if model.current != current:
                 model.current = current
                 self.chatList.scheduleDelayedItemsLayout()
@@ -2043,8 +2043,11 @@ class SettingsWindow(QWidget):
             import webbrowser
             webbrowser.open(self._update_info[1])
 
+    def _current_conversation(self) -> str:
+        return settings.conversation_name(self.owner.current_chat())
+
     def refresh_sync_summary(self):
-        chat = self.owner.current_chat()
+        chat = self._current_conversation()
         self.curChatLabel.set_chat(chat)
         has_chat = bool(chat)
         self.curSyncSwitch.setEnabled(has_chat)
@@ -2159,7 +2162,7 @@ class SettingsWindow(QWidget):
 
     def _default_companion_toggled(self, on: bool):
         settings.save(default_companion_on_val=on)
-        chat = self.owner.current_chat()
+        chat = self._current_conversation()
         if chat and settings.is_chat_reply_muted(chat):
             self.owner.lyrics.hide()
         self.owner._refresh_rail_buttons()
@@ -2177,12 +2180,12 @@ class SettingsWindow(QWidget):
         )
 
     def _on_cur_sync_toggled(self, on: bool):
-        chat = self.owner.current_chat()
+        chat = self._current_conversation()
         if chat:
             self.owner._set_chat_synced(chat, on)
 
     def _on_cur_reply_toggled(self, on: bool):
-        chat = self.owner.current_chat()
+        chat = self._current_conversation()
         if chat:
             self.owner._set_chat_reply_enabled(chat, on)
 

@@ -17,6 +17,7 @@ from core.providers import CUSTOM, DRAFT_PROVIDERS, JEV_ENV, JEV_PROVIDERS, LEGA
 _ROOT = (os.path.dirname(sys.executable) if getattr(sys, "frozen", False)
          else os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 _CONFIG = os.path.join(_ROOT, "config.json")
+MOMENTS_TITLE = "朋友圈"
 _DEFAULT_RELATIONSHIP = "friends"
 _DEFAULT_CONTEXT = 15  # 群聊语境需要略宽的上下文窗口（3~30）
 
@@ -54,14 +55,19 @@ def _read(name: str, default=None):
     return default if value is None else value
 
 
-def _read_str_list(name: str) -> list[str]:
-    raw = _read(name, [])
+def conversation_name(title: str | None) -> str:
+    """挂耳也用标题标识朋友圈，只有普通对话才有会话名。"""
+    name = str(title or "").strip()
+    return "" if name == MOMENTS_TITLE else name
+
+
+def _chat_names(raw) -> list[str]:
     if not isinstance(raw, list):
         return []
     seen: set[str] = set()
     out: list[str] = []
     for item in raw:
-        s = str(item or "").strip()
+        s = conversation_name(item)
         if s and s not in seen:
             seen.add(s)
             out.append(s)
@@ -217,16 +223,16 @@ def default_sync_on() -> bool:
 
 def sync_chats() -> list[str]:
     """按需开启了本地同步（JSONL）的会话白名单。"""
-    return _read_str_list("sync_chats")
+    return _chat_names(_read("sync_chats"))
 
 
 def muted_sync_chats() -> list[str]:
     """在「新对话默认开启同步」模式下手动关闭同步的会话黑名单。"""
-    return _read_str_list("muted_sync_chats")
+    return _chat_names(_read("muted_sync_chats"))
 
 
 def is_chat_synced(chat_name: str) -> bool:
-    title = str(chat_name or "").strip()
+    title = conversation_name(chat_name)
     if not title:
         return False
     if default_sync_on():
@@ -236,7 +242,7 @@ def is_chat_synced(chat_name: str) -> bool:
 
 def set_chat_synced(chat_name: str, on: bool) -> list[str]:
     """即时开/关某个会话的本地落盘同步，并同步维护白/黑名单写回 config.json。"""
-    title = str(chat_name or "").strip()
+    title = conversation_name(chat_name)
     enabled = sync_chats()
     muted = muted_sync_chats()
     if not title:
@@ -257,16 +263,30 @@ def set_chat_synced(chat_name: str, on: bool) -> list[str]:
 
 def enabled_reply_chats() -> list[str]:
     """在「新对话默认关闭伴聊」模式下按需开启了伴聊的会话白名单。"""
-    return _read_str_list("enabled_reply_chats")
+    return _chat_names(_read("enabled_reply_chats"))
 
 
 def muted_reply_chats() -> list[str]:
     """在「新对话默认开启伴聊」模式下手动关闭了伴聊的会话黑名单。"""
-    return _read_str_list("muted_reply_chats")
+    return _chat_names(_read("muted_reply_chats"))
+
+
+def moments_comments() -> bool:
+    """旧配置按原来的默认策略和例外名单还原评论开关，下次保存时单独记录。"""
+    enabled = _read("moments_comments")
+    if enabled is not None:
+        return bool(enabled)
+    default = default_companion_on()
+    exceptions = _read("muted_reply_chats" if default else "enabled_reply_chats", [])
+    if isinstance(exceptions, list) and any(str(item).strip() == MOMENTS_TITLE for item in exceptions):
+        return not default
+    return default
 
 
 def is_chat_reply_muted(chat_name: str) -> bool:
     title = str(chat_name or "").strip()
+    if title == MOMENTS_TITLE:
+        return not moments_comments()
     if not title:
         return not default_companion_on()
     if default_companion_on():
@@ -278,6 +298,9 @@ def set_chat_reply_muted(chat_name: str, muted: bool) -> list[str]:
     """即时开/关某个会话的伴聊状态，并同步维护白/黑名单写回 config.json。"""
     title = str(chat_name or "").strip()
     cur_muted = muted_reply_chats()
+    if title == MOMENTS_TITLE:
+        save(moments_comments_on=not muted)
+        return cur_muted
     cur_enabled = enabled_reply_chats()
     if not title:
         return cur_muted
@@ -446,7 +469,8 @@ def save(relationship_text: str | None = None, context_n: int | None = None, *,
          cli_agent_text: str | None = None,
          cli_model_text: str | None = None,
          use_jev_on: bool | None = None,
-         moments_vision_on: bool | None = None) -> None:
+         moments_vision_on: bool | None = None,
+         moments_comments_on: bool | None = None) -> None:
     """每个参数为空/None = 保留当前值。两把 key 写进程环境 + HKCU\\Environment，不写任何文件。"""
     jev = jev_provider_text if jev_provider_text in JEV_PROVIDERS else jev_provider()
     draft = draft_provider_text if draft_provider_text in DRAFT_PROVIDERS else draft_provider()
@@ -464,16 +488,6 @@ def save(relationship_text: str | None = None, context_n: int | None = None, *,
     keep = lambda new, name: str(_read(name) or "") if new is None else str(new).strip()
     flag = lambda new, now: now() if new is None else bool(new)
 
-    def _clean_list(items: list[str]) -> list[str]:
-        seen: set[str] = set()
-        res: list[str] = []
-        for x in items:
-            s = str(x or "").strip()
-            if s and s not in seen:
-                seen.add(s)
-                res.append(s)
-        return res
-
     # 整个 dict 必须在 open(..., "w") **之前**拼好：open 一上来就把文件截断，
     # 之后再 _read() 读到的是空文件，None 那几项就不是「保留」而是被清空了。
     raw_theme = str(theme_text).strip().lower() if theme_text is not None else ""
@@ -481,10 +495,10 @@ def save(relationship_text: str | None = None, context_n: int | None = None, *,
     mode_val = connection_mode() if connection_mode_text is None else ("cli" if str(connection_mode_text).strip().lower() == "cli" else "api")
     repo_val = update_repo() if update_repo_text is None else str(update_repo_text).strip()
     cdir_val = str(_read("collected_dir") or "").strip() if collected_dir_text is None else str(collected_dir_text).strip()
-    synced = sync_chats() if sync_chats_list is None else _clean_list(sync_chats_list)
-    muted_sync = muted_sync_chats() if muted_sync_chats_list is None else _clean_list(muted_sync_chats_list)
-    enabled_reply = enabled_reply_chats() if enabled_reply_chats_list is None else _clean_list(enabled_reply_chats_list)
-    muted = muted_reply_chats() if muted_reply_chats_list is None else _clean_list(muted_reply_chats_list)
+    synced = sync_chats() if sync_chats_list is None else _chat_names(sync_chats_list)
+    muted_sync = muted_sync_chats() if muted_sync_chats_list is None else _chat_names(muted_sync_chats_list)
+    enabled_reply = enabled_reply_chats() if enabled_reply_chats_list is None else _chat_names(enabled_reply_chats_list)
+    muted = muted_reply_chats() if muted_reply_chats_list is None else _chat_names(muted_reply_chats_list)
     if chat_relationships_map is None:
         chat_rels = chat_relationships()
     else:
@@ -511,6 +525,7 @@ def save(relationship_text: str | None = None, context_n: int | None = None, *,
         "protect_pending_reply": flag(protect_pending_reply_on, protect_pending_reply),
         "persona_learning": flag(persona_learning_on, persona_learning),
         "moments_vision": flag(moments_vision_on, moments_vision),
+        "moments_comments": flag(moments_comments_on, moments_comments),
         "connection_mode": mode_val,
         "cli_agent": keep(cli_agent_text, "cli_agent"),
         "cli_model": keep(cli_model_text, "cli_model"),

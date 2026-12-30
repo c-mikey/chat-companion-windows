@@ -704,18 +704,21 @@ class _DockedRail(QWidget):
     def _open_context_menu(self, pos):
         menu = QMenu(self)
         chat = self.owner.current_chat()
-        header = QAction(f"当前会话：{chat or '尚未识别'}", menu)
-        header.setEnabled(False)
-        menu.addAction(header)
-        menu.addSeparator()
+        conversation = settings.conversation_name(chat)
+        if conversation:
+            header = QAction(f"当前会话：{conversation}", menu)
+            header.setEnabled(False)
+            menu.addAction(header)
+            menu.addSeparator()
 
         if chat:
-            reply_act = QAction("此会话启用伴聊（自动记住）", menu)
+            reply_act = QAction("此会话启用伴聊（自动记住）" if conversation else "启用朋友圈评论建议", menu)
             reply_act.setCheckable(True)
             reply_act.setChecked(not settings.is_chat_reply_muted(chat))
             reply_act.triggered.connect(lambda checked: self.owner._set_chat_reply_enabled(chat, checked))
             menu.addAction(reply_act)
 
+        if conversation:
             sync_act = QAction("同步此会话记录（JSONL）", menu)
             sync_act.setCheckable(True)
             sync_act.setChecked(settings.is_chat_synced(chat))
@@ -731,6 +734,7 @@ class _DockedRail(QWidget):
                     a.setChecked(s == cur_target)
                     a.triggered.connect(lambda _=False, name=s: self.owner._pick_target(chat, name))
                     sub.addAction(a)
+        if chat:
             menu.addSeparator()
 
         cap_act = QAction("暂停全局采集（含伴聊与同步）" if self.owner._capture_on else "恢复全局采集", menu)
@@ -1638,11 +1642,16 @@ class Overlay:
     def _refresh_rail_buttons(self):
         pal = _THEMES[self._theme]
         chat = self.current_chat()
+        in_moments = chat == settings.MOMENTS_TITLE
         synced = settings.is_chat_synced(chat) if chat else False
         muted_reply = settings.is_chat_reply_muted(chat)
         chat_companion_on = self._capture_on and not muted_reply
 
-        if chat_companion_on:
+        if in_moments:
+            self.rail.chatBtn.set_state("评论", dot_color=pal["accent" if chat_companion_on else "gray_dot"],
+                                        active=chat_companion_on, muted=not chat_companion_on)
+            self.rail.chatBtn.setToolTip("点击关闭朋友圈评论建议" if chat_companion_on else "点击开启朋友圈评论建议")
+        elif chat_companion_on:
             self.rail.chatBtn.set_state("伴聊", dot_color=pal["accent"], active=True, muted=False)
             tip_chat = (f"「{chat}」伴聊已开启 · 点击关闭（自动记住本会话设置）"
                         if chat else "伴聊已开启 · 点开聊天会话后可按对话单独开关")
@@ -1670,18 +1679,21 @@ class Overlay:
             muted=not self._capture_on,
         )
         if chat:
-            src_note = "已为本会话单独记住" if has_custom_rel else "沿用全局默认"
+            src_note = "已单独记住" if has_custom_rel else "沿用全局默认"
             self.rail.relBtn.setToolTip(f"「{chat}」关系：{full_rel_lbl}（{src_note}）\n点击 1 秒切换关系并自动记住")
         else:
             self.rail.relBtn.setToolTip(f"默认关系：{full_rel_lbl}\n点开对话后可按会话单独切换并记住")
 
+        self.rail.syncBtn.setEnabled(not in_moments)
         if synced and self._capture_on:
             self.rail.syncBtn.set_state("同步", dot_color=pal["mibo"], active=True, muted=False)
             extra = "（本会话已关伴聊，静默仅同步）" if muted_reply else ""
             self.rail.syncBtn.setToolTip(f"「{chat}」同步已开启{extra}\n点击关闭 · 自动记住本会话设置")
         else:
             self.rail.syncBtn.set_state("同步", dot_color=None, active=False, muted=True)
-            if not self._capture_on:
+            if in_moments:
+                tip = "仅聊天会话支持同步"
+            elif not self._capture_on:
                 tip = "全局采集已暂停"
             else:
                 tip = f"点击开启「{chat}」聊天记录本地同步" if chat else "打开聊天会话后可在此一键开启同步"
@@ -1698,6 +1710,8 @@ class Overlay:
         if self.tray is not None:
             if not self._capture_on:
                 st = "全局采集已暂停"
+            elif in_moments:
+                st = "评论建议已关闭" if muted_reply else "评论建议已开启"
             elif chat and muted_reply:
                 st = "当前会话伴聊已关闭"
             else:

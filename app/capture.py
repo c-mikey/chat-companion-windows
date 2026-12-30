@@ -126,6 +126,7 @@ class Capture:
         self.settle, self.max_wait = settle, max_wait
         self.shape = self.area = self._last_frame = self.pending = None
         self.t = self.t0 = 0.0
+        self._pending_since = self.frame_started = 0.0
         self._pending_ready = threading.Condition()
         # Win11 (build >= 22000) 支持关闭系统自带的粗黄框（draw_border=False），
         # 改由我们自绘纤细的蓝紫渐变微光边框；Win10 2004 以下自动回退 None，绝不抛错。
@@ -140,6 +141,7 @@ class Capture:
         self.ctl = cap.start_free_threaded()
 
     def on_frame_arrived(self, frame, control):
+        arrived = time.perf_counter()
         full = np.ascontiguousarray(frame.frame_buffer[:, :, :3][:, :, ::-1])  # BGRA → RGB；缓冲区回调后就没了，必须拷
         if full.max() == 0:
             return
@@ -164,6 +166,7 @@ class Capture:
                 self.t = time.perf_counter()
                 if self.pending is None:
                     self.t0 = self.t
+                    self._pending_since = arrived
                     self._pending_ready.notify()
             if changed or self.pending is not None:
                 self.pending = full
@@ -180,6 +183,7 @@ class Capture:
             if now - self.t < self.settle and now - self.t0 < self.max_wait:
                 return None
             full, self.pending = self.pending, None
+            self.frame_started = self._pending_since
             return full
 
     def wait_for_settle(self, timeout=0.05):

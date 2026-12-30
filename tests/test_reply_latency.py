@@ -87,6 +87,35 @@ class ReplySchedulingTests(unittest.TestCase):
         self.finish(1)
         self.assertEqual([c.args[0]["candidates"][0] for c in self.ov.show.call_args_list], ["0", "1", "1"])
 
+    def test_latency_includes_capture_and_queue_and_freezes_at_first_preview(self):
+        msg = ("lines", "项目", [("her", None, "到了吗")], (0, 0, 800, 600), (10.0, 11.5))
+        with patch.object(main.time, "perf_counter", return_value=12.0) as clock:
+            main.inbox.put(msg)
+            main.pump()
+            clock.return_value = 18.0
+            self.finish(0, "partial")
+            clock.return_value = 28.0
+            self.finish(0)
+            for shown in self.ov.show.call_args_list:
+                self.assertEqual(shown.args[0]["latency"], (1.5, 0.5, 6.0))
+            main.on_manual_refresh("项目")
+            self.finish(1)
+            self.assertNotIn("latency", self.ov.show.call_args.args[0])
+
+    def test_pending_group_latency_uses_latest_frame(self):
+        self.ov.has_active_suggestions.return_value = False
+        with patch.object(main.time, "monotonic", return_value=10.0) as clock, \
+             patch.object(main.time, "perf_counter", return_value=13.0) as timer:
+            for start in (9, 11):
+                main.inbox.put(("lines", "项目", [("her", "同事", "这周去哪里开会")],
+                                (0, 0, 800, 600), (start, start + 1)))
+                main.pump()
+            clock.return_value = 11.0
+            main.pump()
+            timer.return_value = 17.0
+            self.finish(0)
+            self.assertEqual(self.ov.show.call_args.args[0]["latency"], (1, 1, 4))
+
     def test_burst_bounded_and_keeps_full_context_with_either_completion_order(self):
         for index in (0, 1):
             start = len(self.jobs)
@@ -148,6 +177,39 @@ class ReplySchedulingTests(unittest.TestCase):
 
 
 class JudgeTests(unittest.TestCase):
+    def test_filtered_draft_can_be_used_before_top_up(self):
+        for judge in (False, True):
+            events = []
+
+            def cli(agent, system, turns, **kwargs):
+                events.append("draft" if len(turns) == 1 else "topup")
+                if len(turns) == 1:
+                    return '["周末去哪儿", "去河边走走", "去河边走走！"]'
+                return '["去爬山", "想去看展吗"]'
+
+            def preview(result):
+                events.append((result["filling"], list(result["candidates"])))
+
+            with patch("core.draft.cli_agents.chat", side_effect=cli), \
+                 patch.object(engine, "ask", return_value={"answers": {"best_reply": {"choice": "reply_c"}}}):
+                result = engine.analyze([("her", "周末去哪儿", None)], "friends",
+                                        on_partial=preview, cli_agent="codex", use_jev=judge)
+            self.assertEqual(events[:3], ["draft", (True, ["去河边走走"]), "topup"])
+            self.assertEqual(result["candidates"], ["去河边走走", "去爬山", "想去看展吗"])
+            self.assertEqual(result["best_index"], 2 if judge else 0)
+
+    def test_cancelled_draft_does_not_retry(self):
+        cancelled = threading.Event()
+
+        def cli(*args, **kwargs):
+            cancelled.set()
+            return '["去河边走走"]'
+
+        with patch("core.draft.cli_agents.chat", side_effect=cli) as chat:
+            engine.analyze([("her", "周末去哪儿", None)], "friends", cli_agent="codex",
+                           use_jev=False, cancelled=cancelled.is_set)
+        self.assertEqual(chat.call_count, 1)
+
     def test_only_superseded_request_skips_followup_judge(self):
         for cancelled in (True, False):
             with patch.object(engine, "draft_candidates", return_value=["甲", "乙", "丙"]), \

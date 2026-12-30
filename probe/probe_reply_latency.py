@@ -24,6 +24,7 @@ def run():
 
     def draft(agent, system, turns, **opts):
         calls.append(clock())
+        opts.pop("cancelled", None)  # 本地取消回调不属于模型输入
         prompts.append((agent, system, turns, opts))
         time.sleep(0.04)
         return json.dumps(answers[len(calls) - 1])
@@ -80,6 +81,9 @@ def run():
     assert first in prompts[0][2][0] and second not in prompts[0][2][0]
     assert first in prompts[1][2][0] and second in prompts[1][2][0]
     return {
+        "measurement": "offline_queue_only",
+        "simulated_draft_ms": 40,
+        "simulated_first_ranking_ms": 800,
         "first_ms": round(1000 * (displayed[0][0] - starts[0]), 2),
         "followup_wait_ms": round(1000 * (calls[1] - starts[1]), 2),
         "followup_ms": round(1000 * (displayed[1][0] - starts[1]), 2),
@@ -90,4 +94,5 @@ def run():
 if __name__ == "__main__":
     data = run()
     data.pop("prompts")
+    print("仅测本地排队和调度。使用固定模型回包，不包含 OCR、真实 CLI 启动或联网生成。")
     print(json.dumps(data))

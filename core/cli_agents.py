@@ -558,15 +558,17 @@ def _looks_like_complete_output(text: str) -> bool:
 
 def chat(agent_id: str, system: str, turns: list[str], model: str | None = None,
          timeout: float = 25, thinking: bool = False,
-         image_bytes: bytes | None = None) -> str:
+         image_bytes: bytes | None = None, cancelled: Callable[[], bool] | None = None) -> str:
     """通过本地已登录的 CLI Agent 执行一次无黑框纯文本/多模态生成。
 
-    - thinking=False 时对支持推理深度的 CLI（如 Codex / Claude）传低推理档位换取秒回；
+    - thinking=False 时对支持推理深度的 CLI（如 Codex / Claude）传低推理档位；
     - thinking=True 时传高推理档位深度推敲；
     - Codex 支持通过 -i 附带单条朋友圈临时图看图，并在 finally 中立即销毁临时文件绝不留存。
     """
     if agent_id not in CLI_AGENTS:
         raise JevError(f"未知的 CLI Agent：{agent_id}")
+    if cancelled and cancelled():
+        raise JevError("本次起草已取消")
     spec = CLI_AGENTS[agent_id]
     exe = resolve_executable(spec.cmd)
     if not exe:
@@ -625,6 +627,8 @@ def chat(agent_id: str, system: str, turns: list[str], model: str | None = None,
                         raise
                     # 只在进程尚未启动时回退，避免重复提交同一请求。
                     proc = subprocess.Popen([exe, *cmd[1:]], env=cli_env, **pipes)
+                if cancelled and cancelled():
+                    raise JevError("本次起草已取消")
                 try:
                     if proc.stdin is not None:
                         proc.stdin.write(prompt.encode("utf-8"))
@@ -668,11 +672,13 @@ def chat(agent_id: str, system: str, turns: list[str], model: str | None = None,
                 last_agent_text = ""
                 raw_fallback: list[str] = []
                 while True:
+                    if cancelled and cancelled():
+                        raise JevError("本次起草已取消")
                     rem = deadline - _time.monotonic()
                     if rem <= 0:
                         break
                     try:
-                        line = out_q.get(timeout=min(0.25, rem))
+                        line = out_q.get(timeout=min(0.1 if cancelled else 0.25, rem))
                     except _queue.Empty:
                         continue
                     if line is None:
@@ -718,9 +724,9 @@ def chat(agent_id: str, system: str, turns: list[str], model: str | None = None,
             finally:
                 if proc is not None and not cleanup_started:
                     _kill_proc_tree(proc)
-                    for pipe in (proc.stdout, proc.stderr):
+                    for pipe in (proc.stdin, proc.stdout, proc.stderr):
                         try:
-                            if pipe:
+                            if pipe and not pipe.closed:
                                 pipe.close()
                         except Exception:
                             pass

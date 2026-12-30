@@ -162,7 +162,29 @@ class CodexNpmLaunchTest(unittest.TestCase):
         calls = popen.call_args_list
         self.assertEqual([c.args[0][0] for c in calls], [str(self.native), str(self.shim)])
         self.assertEqual(calls[0].args[0][1:], calls[1].args[0][1:])
+        args = calls[1].args[0]
+        self.assertEqual(args[args.index("--effort") + 1], "low")
+        self.assertEqual(args[args.index("--sandbox") + 1], "read-only")
+        self.assertIn("--ignore-user-config", args)
+        self.assertIn("--ephemeral", args)
         proc.stdin.write.assert_called_once()
+
+    def test_stale_request_reclaims_only_its_own_process(self):
+        proc = Mock(stdin=io.BytesIO(), stdout=io.BytesIO(), stderr=io.BytesIO())
+        cancelled = threading.Event()
+        with patch.object(cli, "resolve_executable", return_value="synthetic"), \
+             patch.object(cli.subprocess, "Popen", return_value=proc) as start, \
+             patch.object(cli, "_kill_proc_tree") as kill:
+            cancelled.set()
+            with self.assertRaises(cli.JevError):
+                cli.chat("codex", "测试", ["已取消"], cancelled=cancelled.is_set)
+            start.assert_not_called()
+            cancelled.clear()
+            proc.stdin.write = Mock(side_effect=lambda data: cancelled.set())
+            with self.assertRaisesRegex(cli.JevError, "取消"):
+                cli.chat("codex", "测试", ["已过期"], cancelled=cancelled.is_set)
+            kill.assert_called_once_with(proc)
+            self.assertTrue(proc.stdin.closed and proc.stdout.closed and proc.stderr.closed)
 
     def test_text_is_available_while_slow_process_is_reaped(self):
         answer = '["一","二","三"]'

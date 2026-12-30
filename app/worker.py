@@ -195,7 +195,7 @@ def run(q, hwnd, enabled, debug_on, app_key=None):
                             lines = reader.read(full[y0:y1, x0:x1], bg)
                             new = reader.new_lines(lines)
                             if new:
-                                q.put(("lines", title, new, rect))
+                                q.put(("lines", title, new, rect, (cap.frame_started, time.perf_counter())))
                 if debug_on.is_set():
                     q.put(("debug", _packet(full, area, title, reader, lines)))
         except Exception:

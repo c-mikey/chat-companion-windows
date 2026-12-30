@@ -607,7 +607,13 @@ def test_qt_ui_v2_smoke():
                         "danger_level": {"score": 0},
                     },
                 }
+                ov.show({"candidates": ["周末见"], "partial": True, "filling": True,
+                         "latency": (1.0, 0.25, 5.0)})
+                assert ov.has_active_suggestions() and "补齐中" in ov.lyrics.badge.text()
+                assert ov.lyrics.headerLabel.toolTip() == ov.lyrics.badge.toolTip()
+                assert ov.lyrics.badge.toolTip().startswith("首批建议就绪 6.25 秒")
                 ov.show(sample_result)
+                assert "首批建议就绪" not in ov.lyrics.badge.toolTip()
                 assert ov.has_active_suggestions() is True
                 assert ov.lyrics.height() <= 72  # 收起态绝不留 160px 大空白！
                 ov.lyrics.set_expanded(True)

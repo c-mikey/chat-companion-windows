@@ -36,7 +36,7 @@ def analyze(messages: list, relationship: str, model: str | None = None,
             cli_agent: str | None = None,
             use_jev: bool = True, cancelled=None) -> dict:
     """支持两种驱动：
-    1. API Key 模式（支持极速并行 on_partial：DeepSeek 起草与 Jev 并行，1~2 秒先出结果）；
+    1. API Key 模式（支持 on_partial：起草与 Jev 并行，先展示可用候选）；
     2. CLI Agent 免 Key 模式（cli_agent 非空）：直接调用本地已登录的大厂 Agent CLI 一站式产出高质量 3 条候选；
     同时：多人微信群聊不再强制依赖 1 对 1 恋爱口径的 Jev 7 题小抄，避免把群友间闲聊误判成「结束话题/留白」。
     """
@@ -46,15 +46,30 @@ def analyze(messages: list, relationship: str, model: str | None = None,
     answers: dict = {}
     judged = False
 
-    # 未开启 Jev 裁判时：无论 API Key 还是 CLI Agent，直接一站式极速产出按推荐度排好的 3 条候选
-    if not use_jev:
-        candidates = draft_candidates(
+    def _preview(candidates, *, filling=False):
+        if not on_partial or (cancelled and cancelled()):
+            return
+        try:
+            on_partial({
+                "candidates": candidates, "best_index": 0, "best_reply": candidates[0],
+                "scores": [0.0] * len(candidates), "answers": {}, "usage": {},
+                "reply_to": reply_to, "partial": True, "filling": filling,
+            })
+        except Exception:
+            pass
+
+    def _run_draft():
+        return draft_candidates(
             messages, relationship, provider=provider, model=model,
             base_url=base_url, timeout=max(timeout, 25) if cli_agent else timeout,
             keep=context, reply_to=reply_to, style=style, thinking=thinking,
             guidance=None, extra_samples=extra_samples, persona_note=persona_note,
-            cli_agent=cli_agent,
+            cli_agent=cli_agent, cancelled=cancelled,
+            on_incomplete=lambda items: _preview(items, filling=True),
         )
+
+    if not use_jev:
+        candidates = _run_draft()
         if not candidates:
             raise JevError("起草结果没有可用候选回复")
         return {
@@ -68,16 +83,6 @@ def analyze(messages: list, relationship: str, model: str | None = None,
         }
 
     if on_partial is not None:
-        # 极速并行路径：起草（API 或 CLI）与 Jev 判断同时发出，起草完成即先展示草稿
-        def _run_draft():
-            return draft_candidates(
-                messages, relationship, provider=provider, model=model,
-                base_url=base_url, timeout=max(timeout, 25) if cli_agent else timeout,
-                keep=context, reply_to=reply_to, style=style, thinking=thinking,
-                guidance=None, extra_samples=extra_samples, persona_note=persona_note,
-                cli_agent=cli_agent,
-            )
-
         def _run_judge():
             if is_group:
                 # 群聊跳过 1 对 1 恋爱口径 7 题，省 1 次海外调用且避免误判「平和结束话题」
@@ -94,19 +99,7 @@ def analyze(messages: list, relationship: str, model: str | None = None,
             candidates = f_draft.result()
             if not candidates:
                 raise JevError("起草结果没有可用候选回复")
-            try:
-                on_partial({
-                    "candidates": candidates,
-                    "best_index": 0,
-                    "best_reply": candidates[0],
-                    "scores": [0.0] * len(candidates),
-                    "answers": {},
-                    "usage": {},
-                    "reply_to": reply_to,
-                    "partial": True,
-                })
-            except Exception:
-                pass
+            _preview(candidates)
             first = f_judge.result()
             if first:
                 answers = first.get("answers") or {}

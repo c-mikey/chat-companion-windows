@@ -47,7 +47,8 @@ state = {
     "user_paused": False,
     "last_probe": 0.0,
     "moment": None,  # {"key", "box", "reply_to", "ocr_lines", "jpeg"}
-    "debounce": {},  # {title: (due_monotonic, rev)}
+    "debounce": {},  # {title: (due_monotonic, rev, frame_times)}
+    "reply_times": None,
 }
 inbox = queue.SimpleQueue()
 results = queue.SimpleQueue()
@@ -309,13 +310,13 @@ def check_update_bg():
         update_result.put(r)
 
 
-def request_analysis(title, payload):
+def request_analysis(title, payload, frame_times=None):
     """优先起草新消息。最多两个在途任务，满时只保留最新一份完整上下文。"""
     if not capture_on.is_set() or settings.is_chat_reply_muted(title):
         return
     state["debounce"].pop(title, None)
     if state["busy"] and state["retiring"] is not None:
-        state["rerun"] = (title, payload, chat_of(title)["rev"])
+        state["rerun"] = (title, payload, chat_of(title)["rev"], frame_times)
         if title == state["active_title"]:
             state["cancel"].set()
         if title == ov.current_chat():
@@ -343,6 +344,7 @@ def request_analysis(title, payload):
     job_id = state["job_id"]
     state["busy"] = True
     state["busy_since"] = time.monotonic()
+    state["reply_times"] = (*frame_times, time.perf_counter()) if frame_times else None
     ov.set_busy(True)
     revision = chat_of(title)["rev"]
     if title == "朋友圈":
@@ -356,9 +358,9 @@ def request_analysis(title, payload):
 def _run_queued():
     pending, state["rerun"] = state["rerun"], None
     if pending:
-        title, payload, revision = pending
+        title, payload, revision, frame_times = pending
         if title in chats and chats[title]["rev"] == revision:
-            request_analysis(title, payload)
+            request_analysis(title, payload, frame_times)
 
 
 def on_manual_refresh(title):
@@ -386,16 +388,16 @@ def _flush_debounced():
     if not state["debounce"]:
         return
     now = time.monotonic()
-    due_titles = [t for t, (due, _) in state["debounce"].items() if now >= due]
+    due_titles = [t for t, (due, _, _) in state["debounce"].items() if now >= due]
     for title in due_titles:
-        _, rev = state["debounce"].pop(title, (0, -1))
+        _, rev, frame_times = state["debounce"].pop(title)
         chat = chat_of(title)
         if rev != chat["rev"] or settings.is_chat_reply_muted(title):
             continue
         msgs = list(chat["history"])
         if not msgs or msgs[-1][0] != "her":
             continue
-        request_analysis(title, msgs)
+        request_analysis(title, msgs, frame_times)
 
 
 def drain():
@@ -494,7 +496,8 @@ def drain():
             if not settings.is_chat_reply_muted("朋友圈"):
                 request_analysis("朋友圈", state["moment"])
             continue
-        _, title, new, area = msg
+        _, title, new, area = msg[:4]
+        frame_times = msg[4] if len(msg) > 4 else None
         title = settings.conversation_name(title)
         if not title:
             continue
@@ -566,15 +569,30 @@ def drain():
 
         # 护栏 3：群聊 0.55s 防抖合并连发消息；单聊仍即时触发
         if is_group:
-            state["debounce"][title] = (time.monotonic() + _GROUP_DEBOUNCE_SEC, chat["rev"])
+            state["debounce"][title] = (time.monotonic() + _GROUP_DEBOUNCE_SEC, chat["rev"], frame_times)
         else:
             msgs = list(chat["history"])
-            request_analysis(title, msgs)
+            request_analysis(title, msgs, frame_times)
 
 
 def tick():
     pump()
     ov.after(50, tick)
+
+
+def _accept_reply(title, result):
+    """首批可用建议就绪时停表，补齐和排序不重置计时。只在当前任务及会话结果中保留。"""
+    times = state["reply_times"]
+    if times:
+        if len(times) == 3:
+            times = state["reply_times"] = (*times, time.perf_counter())
+        frame, recognized, drafting, ready = times
+        result["latency"] = (recognized - frame, drafting - recognized, ready - drafting)
+    chat_of(title)["result"] = result
+    if title == ov.current_chat():
+        ov.show(result)
+    elif not result.get("partial"):
+        ov.set_busy(False)
 
 
 def pump():
@@ -610,9 +628,7 @@ def pump():
                 if (not state["cancel"].is_set() and title in chats and revision == chats[title]["rev"]
                         and capture_on.is_set()
                         and not settings.is_chat_reply_muted(title)):
-                    chat_of(title)["result"] = r
-                    if title == ov.current_chat():
-                        ov.show(r)
+                    _accept_reply(title, r)
                 continue
             state["busy"] = False
             state["busy_since"] = 0.0
@@ -625,11 +641,7 @@ def pump():
                 ov.set_busy(False)
                 continue
             if kind == "ok":
-                chat_of(title)["result"] = r
-                if title == ov.current_chat():
-                    ov.show(r)
-                else:
-                    ov.set_busy(False)
+                _accept_reply(title, r)
             else:
                 ov.set_busy(False)
                 err_txt = str(r or "")

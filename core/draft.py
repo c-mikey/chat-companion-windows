@@ -232,7 +232,7 @@ def draft_candidates(messages: list, relationship: str, provider: str = "deepsee
                      guidance: str | None = None,
                      extra_samples: list[str] | None = None,
                      persona_note: str = "",
-                     cli_agent: str | None = None) -> list[str]:
+                     cli_agent: str | None = None, on_incomplete=None, cancelled=None) -> list[str]:
     """messages: [(from, text)] 或 [(from, text, name)]，from ∈ {her, me}，name = 群里的发言人；
     只看最近 keep 条。返回最多 3 条中文候选（过滤后可能是 0 条，调用方要处理）。
     支持 cli_agent（免 API Key 调用本地已登录的大厂 Agent CLI）或 API Key 直连。"""
@@ -282,7 +282,10 @@ def draft_candidates(messages: list, relationship: str, provider: str = "deepsee
     user += "\n\n输出恰好 3 条候选，按推荐优先级从高到低排，纯 JSON 数组，每条一句。"
 
     if cli_agent:
-        call = lambda turns: cli_agents.chat(cli_agent, SYSTEM, turns, model=model, timeout=timeout, thinking=thinking)  # noqa: E731
+        def call(turns):
+            opts = {"cancelled": cancelled} if cancelled is not None else {}
+            return cli_agents.chat(cli_agent, SYSTEM, turns, model=model, timeout=timeout,
+                                   thinking=thinking, **opts)
     else:
         spec = DRAFT_PROVIDERS[provider]
         key = _api_key(LLM_ENV)
@@ -296,7 +299,9 @@ def draft_candidates(messages: list, relationship: str, provider: str = "deepsee
     content = call([user])
     her_recent = _her_recent(messages)
     cands = _sanitize(_parse_candidates(content), suspects, her_recent)
-    if len(cands) < 3:
+    if len(cands) < 3 and not (cancelled and cancelled()):
+        if cands and on_incomplete:
+            on_incomplete(cands.copy())
         # 模型偶尔只给 1~2 条（V4.1 Flash 实测会把三条揉成一条）。带着它的回答追问一次，要补齐的那几条。
         need = 3 - len(cands)
         try:

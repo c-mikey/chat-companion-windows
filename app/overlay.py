@@ -1125,6 +1125,8 @@ class _LyricsBar(QWidget):
         self.expRefreshBtn.hide()
         self._badge_level = "busy"
         self.badge.setText("● 整理中")
+        self.badge.setToolTip("")
+        self.primaryLabel.setToolTip("")
         self.primaryLabel.setText(text)
         self.expandBtn.hide()
         self._apply_style()
@@ -1147,6 +1149,8 @@ class _LyricsBar(QWidget):
         self.compactBar.show()
         self._badge_level = level
         self.badge.setText("✓ 已填入" if level == "normal" else ("!" if level == "danger" else "● 提示"))
+        self.badge.setToolTip("")
+        self.primaryLabel.setToolTip("")
         self.primaryLabel.setText(text)
         self.expandBtn.hide()
         self.refreshBtn.hide()
@@ -2131,12 +2135,21 @@ class Overlay:
         valid_score = isinstance(score, (int, float)) and isfinite(score) and 0 <= score <= 9
         reply_to = result.get("reply_to")
 
-        parts = [f"建议：{action_txt}", intent_txt]
+        parts = []
+        if answers.get("best_action"):
+            parts.append(f"建议：{action_txt}")
+        if answers.get("true_intent"):
+            parts.append(intent_txt)
         if valid_score:
             parts.append(f"紧张度 {score:.0f}/9")
         if reply_to:
             parts.append(f"回复给 {reply_to}")
-        summary_line = " · ".join(parts)
+        summary = [" · ".join(parts)] if parts else []
+        if result.get("latency"):
+            recognition, wait, draft = result["latency"]
+            summary.append(f"首批建议就绪 {recognition + wait + draft:.2f} 秒")
+            summary.append(f"采集与识别 {recognition:.2f} 秒 · 等待 {wait:.2f} 秒 · 起草 {draft:.2f} 秒")
+        summary_line = "\n".join(summary)
 
         top_score = scores[order[0]]
         # 极简顶栏文案：平时克制清爽，仅高紧张度或指定对象时凸显提示
@@ -2156,8 +2169,9 @@ class Overlay:
                            else f"{len(self.cands)} 条朋友圈评论 · 点击填入评论框（{mode_tag}）")
         elif result.get("partial"):
             badge_level = "normal"
-            badge_text = "✦ 推荐"
-            header_hint = f"{len(self.cands)} 条建议 · 点击直接填入（排序中…）"
+            badge_text = "✦ 补齐中" if result.get("filling") else "✦ 推荐"
+            progress = "补齐中" if result.get("filling") else "排序中"
+            header_hint = f"{len(self.cands)} 条建议 · 点击直接填入（{progress}…）"
         else:
             badge_level = "normal"
             badge_text = f"★ {round(top_score * 100)}%" if top_score is not None else "★ 推荐"

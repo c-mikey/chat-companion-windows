@@ -1313,7 +1313,7 @@ class Overlay:
     def __init__(self, on_fill, on_toggle_capture=None, on_target_change=None, result_of=None,
                  on_toggle_debug=None, on_language_changed=None, on_toggle_sync=None,
                  on_toggle_reply_mute=None, on_manual_refresh=None,
-                 on_relationship_change=None):
+                 on_relationship_change=None, on_name_corrected=None):
         # 在创建首个窗口前声明独立身份，避免任务栏把源码启动的 Jev 归入 Python / IDLE。
         ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(window_track.APP_ID)
         self.app = QApplication.instance() or QApplication([])
@@ -1337,6 +1337,7 @@ class Overlay:
         self.on_toggle_reply_mute = on_toggle_reply_mute
         self.on_manual_refresh = on_manual_refresh
         self.on_relationship_change = on_relationship_change
+        self.on_name_corrected = on_name_corrected
         self.result_of = result_of
 
         self.cands: list[str] = []
@@ -1752,6 +1753,29 @@ class Overlay:
             return
         currently_enabled = not settings.is_chat_reply_muted(chat)
         self._set_chat_reply_enabled(chat, not currently_enabled)
+
+    def correct_chat_name(self, old: str, new: str, *, merge: bool = False) -> str:
+        """保留正在查看的会话上下文，不把两段历史拼成一个对话。"""
+        current = self.current_chat()
+        if not merge and new and new != old and settings.conversation_name(new) == new and (
+            new == current or new in self.feeds or new in self.targets
+            or os.path.isfile(collector.chat_file_path(new))
+        ):
+            raise settings.ChatNameConflict("已有同名会话")
+        target = settings.correct_chat_name(old, new, merge=merge)
+        if self.on_name_corrected:
+            self.on_name_corrected(old, target)
+        for mapping in (self.feeds, self.hers, self.counts, self.targets):
+            if old in mapping:
+                value = mapping.pop(old)
+                if current == old or target not in mapping:
+                    mapping[target] = value
+        if current == old:
+            self.set_chat(target)
+        elif current == target:
+            self.show_cached(None)
+            self._refresh_rail_buttons()
+        return target
 
     def _apply_chat_relationship(self, chat: str, rel_value: str | None):
         """保存当前会话（或全局）关系，刷新挂耳与设置页，并通知主流程立即重算建议。"""

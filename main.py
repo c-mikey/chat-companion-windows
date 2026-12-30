@@ -195,6 +195,24 @@ def on_toggle_reply_mute(title, muted):
             start_analyze(title, msgs)
 
 
+def on_name_corrected(old, new):
+    """更名时保留当前上下文，撤销按旧名称或旧关系生成的建议。"""
+    source = chats.pop(old, None)
+    target = chats.get(new)
+    if source or target:
+        active = source if source and (state["chat"] == old or not target) else target
+        active["rev"] = 1 + max(c["rev"] for c in (source, target) if c)
+        active["result"] = None
+        active["last_filled"] = None
+        chats[new] = active
+    for name in (old, new):
+        state["debounce"].pop(name, None)
+    if state["rerun"] and state["rerun"][0] in (old, new):
+        state["rerun"] = None
+    if state["chat"] == old:
+        state["chat"] = new
+
+
 # 切换关系时按当前会话最新语境即时重算（仅当伴聊开启且有可回复内容）
 def on_relationship_change(title, _rel):
     if not title or not capture_on.is_set() or settings.is_chat_reply_muted(title):
@@ -398,9 +416,11 @@ def drain():
             ov.set_host_theme(msg[1])
             continue
         if kind == "chat":
-            state["chat"] = msg[1]
-            ov.set_chat(msg[1])
-            ov.set_sample_count(style_sample_count(list(chat_of(msg[1])["history"])) if msg[1] else 0)
+            # 已排队的帧可能比用户刚保存的更正更早。
+            title = settings.resolve_title(msg[1])
+            state["chat"] = title
+            ov.set_chat(title)
+            ov.set_sample_count(style_sample_count(list(chat_of(title)["history"])) if title else 0)
             continue
         if kind == "debug":
             if dbg is not None:
@@ -476,6 +496,9 @@ def drain():
                     start_moment_analyze(state["moment"])
             continue
         _, title, new, area = msg
+        title = settings.conversation_name(title)
+        if not title:
+            continue
         state["area"] = area
         ov.set_host_area(area)
         chat = chat_of(title)
@@ -578,7 +601,7 @@ def tick():
                 continue  # 已被看门狗或新任务取代的陈旧回调直接丢弃
             if kind == "partial":
                 # 极速首稿（~1秒出结果）：若会话还没过期且伴聊仍开着，立刻展示给用户点选，后台继续完成排序
-                if (revision == chat_of(title)["rev"]
+                if (title in chats and revision == chats[title]["rev"]
                         and capture_on.is_set()
                         and not settings.is_chat_reply_muted(title)):
                     chat_of(title)["result"] = r
@@ -595,7 +618,8 @@ def tick():
                     else:
                         start_analyze(t, payload)
                     continue
-            if revision != chat_of(title)["rev"] or not capture_on.is_set() or settings.is_chat_reply_muted(title):
+            if (title not in chats or revision != chats[title]["rev"]
+                    or not capture_on.is_set() or settings.is_chat_reply_muted(title)):
                 ov.set_busy(False)
                 continue
             if kind == "ok":
@@ -630,6 +654,7 @@ if __name__ == "__main__":
                  on_toggle_reply_mute=on_toggle_reply_mute,
                  on_manual_refresh=on_manual_refresh,
                  on_relationship_change=on_relationship_change,
+                 on_name_corrected=on_name_corrected,
                  result_of=lambda t: chats.get(t, {}).get("result"))
     try:
         state["hwnd"], found = find_chat_hwnd()

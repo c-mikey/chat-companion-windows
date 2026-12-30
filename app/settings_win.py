@@ -15,12 +15,12 @@ import threading
 from html import escape
 from types import SimpleNamespace
 
-from PySide6.QtCore import QObject, QPointF, QRectF, QSize, QSortFilterProxyModel, QStringListModel, Qt, Signal
+from PySide6.QtCore import QObject, QPointF, QRectF, QSize, QSortFilterProxyModel, QStringListModel, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QBrush, QColor, QFont, QLinearGradient, QPainter, QPainterPath, QPen, QTextLayout,
 )
 from PySide6.QtWidgets import (
-    QButtonGroup, QCheckBox, QComboBox, QFileDialog, QFrame, QGridLayout, QHBoxLayout, QLabel,
+    QButtonGroup, QCheckBox, QComboBox, QDialog, QFileDialog, QFrame, QGridLayout, QHBoxLayout, QLabel,
     QLineEdit, QListView, QPlainTextEdit, QPushButton, QSizePolicy, QSpinBox,
     QStackedWidget, QStyle, QStyledItemDelegate, QVBoxLayout, QWidget,
 )
@@ -596,6 +596,93 @@ class _ChatHeading(QLabel):
         self.setText(self.fontMetrics().elidedText(self._title, Qt.ElideRight, self.contentsRect().width()))
 
 
+class _NameCorrection(QDialog):
+    """编辑打开时的会话，即使用户随后切换了聊天窗口。"""
+
+    def __init__(self, window, name: str):
+        super().__init__(window)
+        self.window_owner = window
+        self.original = name
+        self.setAttribute(Qt.WA_DeleteOnClose)
+        self.setWindowTitle("更正会话名称")
+        self.setObjectName("nameCorrection")
+        self.setFixedWidth(398)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(20, 18, 20, 18)
+        layout.setSpacing(10)
+        label = QLabel(self)
+        label.setObjectName("rowTitle")
+        label.setTextFormat(Qt.PlainText)
+        label.setText(label.fontMetrics().elidedText("原名称  " + name, Qt.ElideMiddle, 352))
+        label.setToolTip(f"<qt>{escape(name)}</qt>")
+        layout.addWidget(label)
+        self.nameEdit = QLineEdit(name, self)
+        self.nameEdit.setObjectName("appleInput")
+        self.nameEdit.setAccessibleName("正确的会话名称")
+        self.nameEdit.setPlaceholderText("输入正确的会话名称")
+        self.nameEdit.setFixedHeight(34)
+        self.nameEdit.setClearButtonEnabled(True)
+        self.nameEdit.selectAll()
+        layout.addWidget(self.nameEdit)
+        self.note = QLabel(self)
+        self.note.setTextFormat(Qt.PlainText)
+        self.note.setWordWrap(True)
+        self.note.setMinimumHeight(34)
+        self.note.setAlignment(Qt.AlignLeft | Qt.AlignTop)
+        layout.addWidget(self.note)
+        actions = QHBoxLayout()
+        actions.addStretch()
+        cancel = QPushButton("取消", self)
+        cancel.setObjectName("appleSecondaryBtn")
+        cancel.clicked.connect(self.reject)
+        self.confirm = QPushButton(self)
+        self.confirm.setObjectName("applePrimaryBtn")
+        self.confirm.clicked.connect(self.accept)
+        for button in (cancel, self.confirm):
+            button.setAutoDefault(False)
+            button.setCursor(Qt.PointingHandCursor)
+            button.setMinimumSize(74, 32)
+            actions.addWidget(button)
+        layout.addLayout(actions)
+        self.nameEdit.textChanged.connect(self._edited)
+        self._edited()
+        window_track.set_native_dark_titlebar(int(self.winId()), window._theme == "dark")
+
+    def _note(self, text, color):
+        self.note.setStyleSheet(f"color: {_APPLE[self.window_owner._theme][color]}; font-size: 12px;")
+        self.note.setText(text)
+        self.adjustSize()
+
+    def _edited(self):
+        self.merging = False
+        name = self.nameEdit.text().strip()
+        self.confirm.setEnabled(bool(name) and name != self.original)
+        self.confirm.setText("保存更正")
+        self.confirm.setDefault(True)
+        self._note("Jev 会记住这个名字。微信备注和已有聊天记录保持不变。", "text_sec")
+
+    def accept(self):
+        if not self.confirm.isEnabled():
+            return
+        try:
+            target = self.window_owner.owner.correct_chat_name(
+                self.original, self.nameEdit.text().strip(), merge=self.merging)
+        except settings.ChatNameConflict:
+            self.merging = True
+            self.confirm.setDefault(False)
+            self.confirm.setText("确认合并")
+            self._note("已有同名会话。合并后优先保留该名称下的同步、伴聊和关系设置，未设置的沿用原会话。", "text")
+            return
+        except ValueError as exc:
+            self._note(str(exc), "red")
+            return
+        except OSError:
+            self._note("无法保存更正，请检查设置文件是否可写。", "red")
+            return
+        self.window_owner._name_corrected(target, self.merging)
+        super().accept()
+
+
 class _ChatNames(QStringListModel):
     Current = Qt.UserRole + 1
 
@@ -616,6 +703,19 @@ class _ChatNames(QStringListModel):
         label = settings.relationship_label(relationship) if relationship else ""
         detail = " · ".join(filter(None, (name, "当前会话" if name == self.current else "", label)))
         return f"<qt>{escape(detail)}</qt>" if role == Qt.ToolTipRole else detail
+
+
+class _ChatList(QListView):
+    def mouseMoveEvent(self, event):
+        on_tag = self.indexAt(event.position().toPoint()).isValid()
+        self.viewport().setCursor(Qt.PointingHandCursor if on_tag else Qt.ArrowCursor)
+        super().mouseMoveEvent(event)
+
+    def keyPressEvent(self, event):
+        if event.key() in (Qt.Key_F2, Qt.Key_Return, Qt.Key_Enter) and self.currentIndex().isValid():
+            self.clicked.emit(self.currentIndex())
+            return
+        super().keyPressEvent(event)
 
 
 class _ChatTag(QStyledItemDelegate):
@@ -945,8 +1045,21 @@ class SettingsWindow(QWidget):
         left_col = QVBoxLayout()
         left_col.setSpacing(8)
         cp = (12, 8, 12, 8)
+        heading = QHBoxLayout()
+        heading.setSpacing(4)
         self.curChatLabel = _ChatHeading()
-        left_col.addWidget(self.curChatLabel)
+        self.curChatLabel.setFixedHeight(24)
+        heading.addWidget(self.curChatLabel, 1)
+        self.correctNameButton = QPushButton("更正", page)
+        self.correctNameButton.setObjectName("correctName")
+        self.correctNameButton.setAccessibleName("更正当前会话名称")
+        self.correctNameButton.setToolTip("更正当前会话名称")
+        self.correctNameButton.setCursor(Qt.PointingHandCursor)
+        self.correctNameButton.setFixedSize(58, 24)
+        self.correctNameButton.setIconSize(QSize(12, 12))
+        self.correctNameButton.clicked.connect(lambda: self._correct_name(self._current_conversation()))
+        heading.addWidget(self.correctNameButton)
+        left_col.addLayout(heading)
 
         sess_group = _GroupCard(page)
         self.curSyncSwitch = self._new_toggle(sess_group)
@@ -989,7 +1102,9 @@ class SettingsWindow(QWidget):
 
         right_col = QVBoxLayout()
         right_col.setSpacing(8)
-        right_col.addWidget(self._make_lbl("实时识别记录（OCR 原文）", "sectionLabel"))
+        feed_heading = self._make_lbl("实时识别记录（OCR 原文）", "sectionLabel")
+        feed_heading.setFixedHeight(self.curChatLabel.height())
+        right_col.addWidget(feed_heading)
         ocr_group = _GroupCard(page)
         self.feed = QPlainTextEdit(ocr_group)
         self.feed.setObjectName("appleTextArea")
@@ -1029,6 +1144,11 @@ class SettingsWindow(QWidget):
         self.listCount.setAlignment(Qt.AlignCenter)
         self.listCount.setFixedHeight(22)
         header.addWidget(self.listCount)
+        self.listHint = self._make_lbl("点击标签更正名称", "rowSub")
+        header.addWidget(self.listHint)
+        self.hintTimer = QTimer(self.listHint)
+        self.hintTimer.setSingleShot(True)
+        self.hintTimer.timeout.connect(lambda: self.listHint.setText("点击标签更正名称"))
         header.addStretch()
         self.listSearch = QLineEdit(page)
         self.listSearch.setObjectName("chatSearch")
@@ -1042,11 +1162,13 @@ class SettingsWindow(QWidget):
         layout.addLayout(header)
         self.listFilter = QSortFilterProxyModel(page)
         self.listFilter.setFilterCaseSensitivity(Qt.CaseInsensitive)
-        self.chatList = QListView(page)
+        self.chatList = _ChatList(page)
         self.chatList.setModel(self.listFilter)
         self.chatTags = _ChatTag(self.chatList)
         self.chatList.setItemDelegate(self.chatTags)
         self.chatList.setEditTriggers(QListView.NoEditTriggers)
+        self.chatList.clicked.connect(lambda index: self._correct_name(index.data()))
+        self.chatList.setMouseTracking(True)
         self.chatList.setObjectName("chatList")
         self.chatList.setFlow(QListView.LeftToRight)
         self.chatList.setWrapping(True)
@@ -1063,6 +1185,7 @@ class SettingsWindow(QWidget):
         return page
 
     def _open_chat_list(self, button: _ChatListButton):
+        self.listHint.setText("点击标签更正名称")
         self.listSearch.clear()
         self._active_list = button
         self.listFilter.setSourceModel(button.names)
@@ -1086,6 +1209,27 @@ class SettingsWindow(QWidget):
             self._close_chat_list()
             return
         super().keyPressEvent(event)
+
+    def _correct_name(self, name: str):
+        if name and name != settings.MOMENTS_TITLE:
+            _NameCorrection(self, name).open()
+
+    def _name_corrected(self, name: str, merged: bool):
+        self.refresh_sync_summary()
+        message = "已合并同名会话" if merged else "已更正会话名称"
+        if not self._active_list:
+            self._show_feedback(message)
+            return
+        self.listHint.setText(message)
+        self.hintTimer.start(2500)
+        if self.listSearch.text().strip().casefold() not in name.casefold():
+            self.listSearch.clear()
+        source = self._active_list.names
+        match = source.match(source.index(0, 0), Qt.DisplayRole, name, 1, Qt.MatchExactly)
+        if match:
+            index = self.listFilter.mapFromSource(match[0])
+            self.chatList.setCurrentIndex(index)
+            self.chatList.scrollTo(index)
 
     def _refresh_chat_details(self):
         if self._active_list:
@@ -1928,6 +2072,7 @@ class SettingsWindow(QWidget):
             self._theme_pref = self._theme
         pal = _APPLE[self._theme]
         self.listBack.setIcon(FluentIcon.LEFT_ARROW.icon(color=pal["accent"]))
+        self.correctNameButton.setIcon(FluentIcon.EDIT.icon(color=pal["accent"]))
         self.searchAction.setIcon(FluentIcon.SEARCH.icon(color=pal["text_sec"]))
         self.chatTags.theme = self._theme
         self.chatList.viewport().update()
@@ -1961,6 +2106,10 @@ class SettingsWindow(QWidget):
         self.setStyleSheet(
             f"QWidget {{ font-family: 'SF Pro Text', 'PingFang SC', 'Microsoft YaHei UI', 'Segoe UI', sans-serif; }}"
             f"QWidget#appleSettingsHost {{ background: {pal['canvas']}; }}"
+            f"QDialog#nameCorrection {{ background: {pal['canvas']}; }}"
+            f"QPushButton#correctName {{ background: transparent; border: none; border-radius: 6px; "
+            f"color: {pal['accent']}; font-size: 12px; }}"
+            f"QPushButton#correctName:hover, QPushButton#correctName:focus {{ background: {pal['accent_soft']}; }}"
             f"QFrame#appleShell {{ background: {pal['canvas']}; border: none; }}"
             f"QFrame#appleSidebar {{ background: {pal['sidebar']}; border: none; border-right: 1px solid {pal['hairline']}; }}"
             f"QFrame#appleCanvas {{ background: {pal['canvas']}; border: none; }}"
@@ -2013,6 +2162,7 @@ class SettingsWindow(QWidget):
             f"QPushButton#applePrimaryBtn {{ background: {pal['accent']}; color: #ffffff; border: none; "
             f"border-radius: 6px; padding: 0 14px; font-size: 12px; font-weight: 500; }}"
             f"QPushButton#applePrimaryBtn:hover {{ background: {pal['accent_hover']}; }}"
+            f"QPushButton#applePrimaryBtn:disabled {{ background: {pal['idle_pill_bg']}; color: {pal['text_sec']}; }}"
             f"QPushButton#appleSecondaryBtn {{ background: {pal['btn_bg']}; color: {pal['text']}; "
             f"border: 1px solid {pal['input_border']}; border-radius: 6px; padding: 0 11px; font-size: 12px; }}"
             f"QPushButton#appleSecondaryBtn:hover {{ background: {pal['btn_hover']}; }}"
@@ -2050,6 +2200,7 @@ class SettingsWindow(QWidget):
         chat = self._current_conversation()
         self.curChatLabel.set_chat(chat)
         has_chat = bool(chat)
+        self.correctNameButton.setVisible(has_chat)
         self.curSyncSwitch.setEnabled(has_chat)
         self.curReplySwitch.setEnabled(has_chat)
         self._set_toggle_quiet(self.curSyncSwitch, settings.is_chat_synced(chat) if has_chat else False)

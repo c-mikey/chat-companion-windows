@@ -387,6 +387,58 @@ def _check_moments_excluded_from_chat_lists(ov):
         assert not sw.curSyncSwitch.isEnabled() and not sw.curReplySwitch.isEnabled()
 
 
+def _check_manual_correction(ov):
+    """当前会话、搜索结果和旧识别名应同步更新，重名需再次确认。"""
+    from PySide6.QtCore import Qt
+    from PySide6.QtTest import QTest
+
+    sw = ov.settings_win
+    with tempfile.TemporaryDirectory() as tmp, patch.object(settings, "_CONFIG", os.path.join(tmp, "config.json")):
+        settings.save(sync_chats_list=["夏目", "阅读群"], enabled_reply_chats_list=["夏目"],
+                      collected_dir_text=tmp)
+        ov.set_chat("朋友圈")
+        ov.open_settings(tab=0)
+        assert not sw.correctNameButton.isVisible()
+        ov.set_chat("夏目")
+        ov.log_message("her", "周末见")
+        sw.correctNameButton.click()
+        dialog = ov.app.activeModalWidget()
+        assert dialog.nameEdit.selectedText() == "夏目" and not dialog.confirm.isEnabled()
+        dialog.nameEdit.setText("夏日")
+        QTest.keyClick(dialog.nameEdit, Qt.Key_Return)
+        ov.app.processEvents()
+        assert ov.current_chat() == "夏日" and "周末见" in sw.feed.toPlainText()
+        assert settings.enabled_reply_chats() == ["夏日"]
+        assert settings.sync_chats() == ["夏日", "阅读群"]
+
+        sw.syncListButton.click()
+        sw.listSearch.setText("夏")
+        ov.app.processEvents()
+        index = sw.listFilter.index(0, 0)
+        QTest.mouseClick(sw.chatList.viewport(), Qt.LeftButton, pos=sw.chatList.visualRect(index).center())
+        dialog = ov.app.activeModalWidget()
+        dialog.nameEdit.setText("阅读群")
+        dialog.confirm.click()
+        assert dialog.confirm.text() == "确认合并" and sw.listCount.text() == "1 / 2"
+        QTest.keyClick(dialog, Qt.Key_Escape)
+        ov.app.processEvents()
+        assert settings.sync_chats() == ["夏日", "阅读群"]
+
+        sw.chatList.setCurrentIndex(index)
+        QTest.keyClick(sw.chatList, Qt.Key_F2)
+        dialog = ov.app.activeModalWidget()
+        ov.set_chat("另一个会话")
+        dialog.nameEdit.setText("阅读群")
+        dialog.confirm.click()
+        dialog.confirm.click()
+        ov.app.processEvents()
+        assert ov.current_chat() == "另一个会话"
+        assert settings.resolve_title("夏目") == "阅读群"
+        assert sw.listCount.text() == "1" and not sw.listSearch.text()
+        assert sw.chatList.currentIndex().data() == "阅读群"
+        sw.listBack.click()
+
+
 def test_qt_ui_v2_smoke():
     """验证后台常驻、原生 Windows 设置页标题栏、导航点击切换、流线侧耳与待发保护。"""
     import ctypes
@@ -646,6 +698,7 @@ def test_qt_ui_v2_smoke():
                 assert settings.has_chat_relationship("甲方张总") is False
                 _check_settings_lists(ov)
                 _check_moments_excluded_from_chat_lists(ov)
+                _check_manual_correction(ov)
             finally:
                 if ov.tray is not None:
                     ov.tray.hide()

@@ -100,6 +100,20 @@ class ChatTitleTests(unittest.TestCase):
         for name in ("项目A", "项目B", "项目C"):
             self.assertEqual(settings.resolve_title(name), "项目A")
 
+    def test_sync_keeps_distinct_chats_with_the_same_windows_filename_separate(self):
+        root = self.cfg.parent
+        names = ["项目/甲", "项目_甲", "项目:甲", "长" * 120 + "甲", "长" * 120 + "乙"]
+        if sys.platform == "win32":
+            names.extend(["Team", "team"])
+        self.write_config(sync_chats=names)
+        for name in names + names[::-1]:
+            self.assertTrue(collector.collect(name, "her", None, "测试", base_dir=str(root)))
+        self.assertEqual(len(list(root.glob("*.jsonl"))), len(names))
+        for name in names:
+            path = Path(collector.chat_file_path(name, str(root)))
+            records = path.read_text(encoding="utf-8").splitlines()
+            self.assertEqual([json.loads(row)["chat"] for row in records], [name, name])
+
     def test_invalid_and_stale_corrections_do_not_write(self):
         self.write_config(chat_aliases={"旧名": "现名", "别的旧名": "别的现名"})
         original = self.cfg.read_bytes()

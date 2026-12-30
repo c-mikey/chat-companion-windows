@@ -10,6 +10,7 @@ import json
 import os
 import re
 from datetime import datetime
+from itertools import count
 from typing import Callable
 
 from app import settings
@@ -39,8 +40,25 @@ def sanitize_filename(chat_name: str) -> str:
 
 
 def chat_file_path(chat_name: str, base_dir: str | None = None) -> str:
+    """Windows 文件名可能因截断、替换符号或忽略大小写而重名，按首条记录核对归属。"""
     root = base_dir or collected_dir()
-    return os.path.join(root, f"{sanitize_filename(chat_name)}.jsonl")
+    title = chat_name.strip()
+    stem = sanitize_filename(title)
+    for number in count(1):
+        suffix = "" if number == 1 else f" ({number})"
+        path = os.path.join(root, f"{stem}{suffix}.jsonl")
+        try:
+            with open(path, "rb") as existing:
+                first = existing.readline(1024 * 1024)
+            if not first:
+                return path
+            record = json.loads(first)
+        except FileNotFoundError:
+            return path
+        except ValueError:
+            continue  # 无法确认归属的旧文件保留原样
+        if isinstance(record, dict) and record.get("chat") == title:
+            return path
 
 
 def collect(

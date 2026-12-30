@@ -598,7 +598,6 @@ class _ChatHeading(QLabel):
 
 class _ChatNames(QStringListModel):
     Current = Qt.UserRole + 1
-    Relationship = Qt.UserRole + 2
 
     def __init__(self, parent):
         super().__init__(parent)
@@ -606,7 +605,7 @@ class _ChatNames(QStringListModel):
         self.relationships: dict[str, str] = {}
 
     def data(self, index, role=Qt.DisplayRole):
-        if role not in (self.Current, self.Relationship, Qt.ToolTipRole, Qt.AccessibleTextRole):
+        if role not in (self.Current, Qt.ToolTipRole, Qt.AccessibleTextRole):
             return super().data(index, role)
         name = super().data(index, Qt.DisplayRole)
         if not name:
@@ -615,16 +614,18 @@ class _ChatNames(QStringListModel):
             return name == self.current
         relationship = self.relationships.get(name)
         label = settings.relationship_label(relationship) if relationship else ""
-        if role == self.Relationship:
-            return label
         detail = " · ".join(filter(None, (name, "当前会话" if name == self.current else "", label)))
         return f"<qt>{escape(detail)}</qt>" if role == Qt.ToolTipRole else detail
 
 
-class _ChatRow(QStyledItemDelegate):
-    """只绘制可见会话。首字底色由完整名称决定，筛选和重启后保持一致。"""
+class _ChatTag(QStyledItemDelegate):
+    """标签按名称宽度排布，保留 44px 点击区和相邻标签间距。"""
 
-    HEIGHT = 58
+    GAP = 8
+    HEIGHT = 44
+    TEXT_LEFT = 39
+    TEXT_RIGHT = 11
+    CURRENT_SPACE = 42
     _colors = {
         "light": ("#aa611b", "#b94f72", "#087c72", "#456c99", "#8152ba", "#346bc1"),
         "dark": ("#f4b777", "#f79eb6", "#6ed1c7", "#91c9ea", "#c69af6", "#91baff"),
@@ -635,69 +636,60 @@ class _ChatRow(QStyledItemDelegate):
         self.theme = "light"
 
     def sizeHint(self, option, index):
-        return QSize(0, self.HEIGHT)
+        width = option.fontMetrics.horizontalAdvance(index.data()) + 2  # 留出字形边缘和缩放取整余量
+        width += self.TEXT_LEFT + self.TEXT_RIGHT + self.GAP
+        if index.data(_ChatNames.Current):
+            width += self.CURRENT_SPACE
+        return QSize(min(width, self.parent().viewport().width()), self.HEIGHT + self.GAP)
 
     def paint(self, painter, option, index):
         name = index.data()
         if not name:
             return
         pal = _APPLE[self.theme]
-        row = QRectF(option.rect)
+        tag = QRectF(option.rect).adjusted(0, self.GAP / 2, -self.GAP, -self.GAP / 2)
+        outline = tag.adjusted(0.5, 0.5, -0.5, -0.5)
+        current = index.data(_ChatNames.Current)
+        selected = bool(option.state & QStyle.State_Selected)
+        hovered = bool(option.state & QStyle.State_MouseOver)
         painter.save()
         painter.setRenderHint(QPainter.Antialiasing)
+        edge = QColor(pal["accent"]) if selected or hovered else QColor(128, 128, 128, 38)
+        if hovered and not selected:
+            edge.setAlpha(120)
+        painter.setPen(QPen(edge, 1))
+        painter.setBrush(QColor(pal["card"]))
+        painter.drawRoundedRect(outline, 22, 22)
         painter.setPen(Qt.NoPen)
-        if index.row():
-            painter.fillRect(QRectF(row.left() + 57, row.top(), row.width() - 66, 1), QColor(128, 128, 128, 35))
-        if option.state & (QStyle.State_Selected | QStyle.State_MouseOver):
-            color = QColor(pal["accent"]) if option.state & QStyle.State_Selected else QColor(128, 128, 128)
-            color.setAlpha(30 if self.theme == "dark" else 21)
-            painter.setBrush(color)
-            painter.drawRoundedRect(row, 8, 8)
+        if selected or hovered:
+            painter.setBrush(QColor(0, 122, 255, 26 if selected else 12))
+            painter.drawRoundedRect(outline, 22, 22)
 
         font = QFont(option.font)
-        font.setPixelSize(16)
+        font.setPixelSize(13)
         font.setWeight(QFont.DemiBold)
         painter.setFont(font)
-        avatar = QRectF(row.left() + 11, row.center().y() - 17, 34, 34)
+        avatar = QRectF(tag.left() + 6, tag.center().y() - 13, 26, 26)
         colors = self._colors[self.theme]
         ink = QColor(colors[sum(map(ord, name)) % len(colors)])
         tint = QColor(ink)
         tint.setAlpha(36)
         painter.setBrush(tint)
-        painter.drawRoundedRect(avatar, 10, 10)
+        painter.drawEllipse(avatar)
         painter.setPen(ink)
         initial = next((c for c in name if c.isalnum()), name[0])
         painter.drawText(avatar, Qt.AlignCenter, initial.upper()[:1])
 
-        font.setPixelSize(11)
-        font.setWeight(QFont.Normal)
-        painter.setFont(font)
-        fm = painter.fontMetrics()
-        text = row.adjusted(57, 0, -12, 0)
-        relation = index.data(_ChatNames.Relationship)
-        if relation:
-            badge = fm.elidedText(relation, Qt.ElideRight, 102)
-            width = fm.horizontalAdvance(badge) + 14
-            rect = QRectF(text.right() - width, row.center().y() - 10, width, 20)
-            painter.setPen(Qt.NoPen)
-            painter.setBrush(QColor(pal["card_dim"]))
-            painter.drawRoundedRect(rect, 6, 6)
-            painter.setPen(QColor("#646872" if self.theme == "light" else "#bcbcc4"))
-            painter.drawText(rect, Qt.AlignCenter, badge)
-            text.setRight(rect.left() - 12)
-
-        current = index.data(_ChatNames.Current)
+        text = tag.adjusted(self.TEXT_LEFT, 0, -self.TEXT_RIGHT, 0)
         if current:
-            text.adjust(0, 0, -44, 0)
-        font.setPixelSize(14)
-        font.setWeight(QFont.Medium)
-        painter.setFont(font)
-        metrics = painter.fontMetrics()
+            text.adjust(0, 0, -self.CURRENT_SPACE, 0)
+        painter.setFont(option.font)
+        metrics = option.fontMetrics
         visible = metrics.elidedText(name, Qt.ElideMiddle, int(text.width()))
         painter.setPen(QColor(pal["text"]))
         query = index.model().filterRegularExpression()
         if query.pattern():
-            layout = QTextLayout(visible, font)
+            layout = QTextLayout(visible, option.font)
             highlights = []
             hits = query.globalMatch(visible)
             while hits.hasNext():
@@ -714,15 +706,15 @@ class _ChatRow(QStyledItemDelegate):
         else:
             painter.drawText(text, Qt.AlignLeft | Qt.AlignVCenter, visible)
         if current:
-            x = text.left() + metrics.horizontalAdvance(visible) + 8
-            tag = QRectF(x, row.center().y() - 10, 36, 20)
+            badge = QRectF(text.right() + 6, tag.center().y() - 10, 36, 20)
             font.setPixelSize(11)
+            font.setWeight(QFont.Medium)
             painter.setFont(font)
             painter.setPen(Qt.NoPen)
             painter.setBrush(QColor(0, 122, 255, 32))
-            painter.drawRoundedRect(tag, 6, 6)
+            painter.drawRoundedRect(badge, 8, 8)
             painter.setPen(QColor("#006bd9" if self.theme == "light" else "#78baff"))
-            painter.drawText(tag, Qt.AlignCenter, "当前")
+            painter.drawText(badge, Qt.AlignCenter, "当前")
         painter.restore()
 
 
@@ -1048,25 +1040,26 @@ class SettingsWindow(QWidget):
         self.listSearch.textChanged.connect(self._filter_chat_list)
         header.addWidget(self.listSearch)
         layout.addLayout(header)
-        self.listCard = _GroupCard(page)
         self.listFilter = QSortFilterProxyModel(page)
         self.listFilter.setFilterCaseSensitivity(Qt.CaseInsensitive)
-        self.chatList = QListView(self.listCard)
+        self.chatList = QListView(page)
         self.chatList.setModel(self.listFilter)
-        self.chatRows = _ChatRow(self.chatList)
-        self.chatList.setItemDelegate(self.chatRows)
+        self.chatTags = _ChatTag(self.chatList)
+        self.chatList.setItemDelegate(self.chatTags)
         self.chatList.setEditTriggers(QListView.NoEditTriggers)
         self.chatList.setObjectName("chatList")
-        self.chatList.setUniformItemSizes(True)
+        self.chatList.setFlow(QListView.LeftToRight)
+        self.chatList.setWrapping(True)
+        self.chatList.setResizeMode(QListView.Adjust)
         self.chatList.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.chatList.setVerticalScrollMode(QListView.ScrollPerPixel)
         self.listEmpty = self._make_lbl("", "rowSub")
-        self.listEmpty.setAlignment(Qt.AlignCenter)
-        self.listBody = QStackedWidget(self.listCard)
+        self.listEmpty.setAlignment(Qt.AlignHCenter | Qt.AlignTop)
+        self.listEmpty.setContentsMargins(0, 42, 0, 0)
+        self.listBody = QStackedWidget(page)
         self.listBody.addWidget(self.chatList)
         self.listBody.addWidget(self.listEmpty)
-        self.listCard.add_row(self.listBody, padding=(5, 4, 5, 4))
-        layout.addWidget(self.listCard, 1)
+        layout.addWidget(self.listBody, 1)
         return page
 
     def _open_chat_list(self, button: _ChatListButton):
@@ -1097,7 +1090,10 @@ class SettingsWindow(QWidget):
     def _refresh_chat_details(self):
         if self._active_list:
             model = self._active_list.names
-            model.current = self.owner.current_chat()
+            current = self.owner.current_chat()
+            if model.current != current:
+                model.current = current
+                self.chatList.scheduleDelayedItemsLayout()
             model.relationships = settings.chat_relationships()
             self._filter_chat_list()
             self.chatList.viewport().update()
@@ -1112,7 +1108,6 @@ class SettingsWindow(QWidget):
         count = f"{n} / {button.names.rowCount()}" if query else str(n)
         self.listTitle.setText(button.text())
         self.listCount.setText(count)
-        self.listCard.setMaximumHeight(n * _ChatRow.HEIGHT + 10 if n else 116)
         self.listEmpty.setText("没有匹配的会话" if query else "暂无会话")
         self.listBody.setCurrentWidget(self.chatList if n else self.listEmpty)
 
@@ -1934,7 +1929,7 @@ class SettingsWindow(QWidget):
         pal = _APPLE[self._theme]
         self.listBack.setIcon(FluentIcon.LEFT_ARROW.icon(color=pal["accent"]))
         self.searchAction.setIcon(FluentIcon.SEARCH.icon(color=pal["text_sec"]))
-        self.chatRows.theme = self._theme
+        self.chatTags.theme = self._theme
         self.chatList.viewport().update()
         for item in self._nav_items:
             item.set_theme(self._theme)

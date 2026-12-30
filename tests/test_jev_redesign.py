@@ -256,7 +256,7 @@ def test_cli_agents_and_group_bystander():
 
 
 def _check_settings_lists(ov):
-    """长名单不挤压设置区，搜索、挂耳切换和默认策略即时生效。"""
+    """会话标签按名称换行，搜索、挂耳切换和默认策略即时生效。"""
     from PySide6.QtCore import Qt
     from PySide6.QtTest import QTest
 
@@ -268,6 +268,7 @@ def _check_settings_lists(ov):
         assert not sw.syncListButton.isEnabled() and not sw.replyListButton.isEnabled()
         before = (sw.feed.size(), sw.syncListButton.geometry(), sw.replyListButton.geometry())
         names = [f"产品协作会议 · 第 {i:03d} 组" for i in range(499)]
+        names[:3] = ["林安", "周末徒步小队", "读书会"]
         long_name = "Team [X] " + "讨论组" * 30
         settings.save(sync_chats_list=names + [long_name], enabled_reply_chats_list=["读书会"],
                       chat_relationships_map={long_name: "colleagues"},
@@ -284,6 +285,11 @@ def _check_settings_lists(ov):
         assert sw.listTitle.text() == "已开启同步" and sw.listCount.text() == "500"
         assert not sw.saveButton.isVisible() and not sw.pageTitle.isVisible()
         assert view.model().rowCount() == 500 and view.verticalScrollBar().maximum() > 0
+        first = view.model().index(0, 0)
+        second = view.model().index(1, 0)
+        short, wide = view.visualRect(first), view.visualRect(second)
+        assert short.top() == wide.top() and short.right() < wide.left()
+        assert short.width() < wide.width() and short.height() >= 44
         view.scrollToBottom()
         last = view.model().index(499, 0)
         assert view.viewport().rect().intersects(view.visualRect(last))
@@ -292,13 +298,17 @@ def _check_settings_lists(ov):
         assert view.model().index(0, 0).data(Qt.AccessibleTextRole) == names[0]
         ov.set_chat(names[0])
         assert "当前会话" not in last.data(Qt.AccessibleTextRole)
-        assert "当前会话" in view.model().index(0, 0).data(Qt.AccessibleTextRole)
+        assert "当前会话" in first.data(Qt.AccessibleTextRole)
+        QTest.qWait(30)
+        assert view.visualRect(first).width() > short.width()
+        assert not view.visualRect(first).intersects(view.visualRect(second))
         QTest.mouseClick(sw.listSearch, Qt.LeftButton)
         QTest.keyClicks(sw.listSearch, "team [x]")
         assert view.model().rowCount() == 1 and view.model().index(0, 0).data() == long_name
         ov.app.processEvents()
         assert sw.listCount.text() == "1 / 500"
-        assert view.viewport().height() == view.sizeHintForRow(0)
+        assert view.viewport().rect().contains(view.visualRect(view.model().index(0, 0)))
+        assert view.horizontalScrollBar().maximum() == 0
         assert not view.grab().isNull()
         ov._set_chat_synced(long_name, False)
         assert sw.listEmpty.isVisible() and "499 个会话" in sw.syncListButton.count.text()
@@ -307,6 +317,8 @@ def _check_settings_lists(ov):
         assert sw.pageTitle.isVisible() and sw.saveButton.isVisible()
         QTest.mouseClick(sw.replyListButton, Qt.LeftButton)
         assert not sw.listSearch.text() and view.model().index(0, 0).data() == "读书会"
+        ov.app.processEvents()
+        assert view.visualRect(view.model().index(0, 0)).width() < view.viewport().width() / 2
         QTest.mouseClick(sw.listBack, Qt.LeftButton)
         sw.defaultCompanionSwitch.setChecked(True)
         sw.defaultSyncSwitch.setChecked(True)

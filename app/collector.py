@@ -57,7 +57,7 @@ def collect(
     任何异常均静默吞掉并返回 False，确保旁路功能绝不阻塞或拖垮主界面。
     """
     try:
-        title = str(chat_name or "").strip()
+        title = settings.conversation_name(chat_name)
         body = str(text or "")
         if not title or not body:
             return False

@@ -7,7 +7,8 @@ import time
 import numpy as np
 from rapidocr_onnxruntime import RapidOCR
 
-from app.chatapps import DEFAULT, ChatApp
+from app.chat_titles import clean_ocr_title
+from app.chatapps import DEFAULT, WECHAT, ChatApp
 
 _ENGINES: dict = {}   # backend name -> engine, shared per process
 _FELL_BACK = set()    # backends that failed once; don't retry every frame
@@ -34,17 +35,66 @@ def _engine(app: ChatApp = DEFAULT):
     return _ENGINES[want]
 
 
-def read_title(header, app: ChatApp = DEFAULT):
-    """面板头部那一条截图 → 会话名（numpy RGB）。取最靠上的一行，同一行里取最左的
-    （右边是图标按钮，OCR 不出字；下面那行是公告）。群聊的成员数「(422)」去掉，只留名字当 key。
-    认不出返回 ""。一次约 60ms，所以调用方只在头部像素变了时才问。"""
-    res, _ = _engine(app)(header, use_cls=False)
+_SHORT_CJK_TITLE = re.compile(r"([\u3400-\u9fff]{2,4})([\W\d_]*)")
+_TITLE_CONFIDENCE = 0.75
+_MAX_TITLE_UPSCALE_SIDE = 1000  # 2 倍放大后不超过 RapidOCR 默认的 2000 像素输入上限
+
+
+def _title_line(ocr, header, *, left_only=False):
+    res, _ = ocr(header, use_cls=False)
+    if left_only:
+        # 微信标题从左侧起排，工具图标即使被认成一个字也不能单独当标题。
+        res = [r for r in res or [] if r[0][0][0] < header.shape[1] / 2]
     if not res:
-        return ""
+        return None
     first = min(res, key=lambda r: r[0][0][1])
-    row = first[0][0][1] + (first[0][2][1] - first[0][0][1])  # 框底：顶在这之上的算同一行
-    text = min((r for r in res if r[0][0][1] < row), key=lambda r: r[0][0][0])[1]
-    return re.sub(r"\s*[（(]\d+[)）]\s*$", "", text.strip())
+    row = first[0][2][1]  # 框底：顶在这之上的算同一行
+    return min((r for r in res if r[0][0][1] < row), key=lambda r: r[0][0][0])
+
+
+def _title_crop(header, box):
+    # 只重读命中的标题框，留白让检测器看全笔画，也避免把整条工具栏放大。
+    margin = 16
+    x0, y0 = np.floor(np.min(box, axis=0)).astype(int)
+    x1, y1 = np.ceil(np.max(box, axis=0)).astype(int)
+    return header[max(0, y0 - margin):y1 + margin, max(0, x0 - margin):x1 + margin]
+
+
+def read_title(header, app: ChatApp = DEFAULT):
+    """返回面板顶行最靠左的会话名。识别失败时返回空字符串。"""
+    if not header.size:
+        return ""
+    wechat = app.key == WECHAT.key
+    ocr = _engine(app)
+    result = _title_line(ocr, header, left_only=wechat)
+    if not wechat:
+        return re.sub(r"\s*[（(]\d+[)）]\s*$", "", result[1].strip()) if result else ""
+
+    box, raw, score = result or (None, "", 0.0)
+    title = clean_ocr_title(raw) if score >= _TITLE_CONFIDENCE else ""
+    short = _SHORT_CJK_TITLE.fullmatch(title)
+    if title and not short:
+        return title
+
+    crop = _title_crop(header, box) if short else header
+    if not crop.size or max(crop.shape[:2]) > _MAX_TITLE_UPSCALE_SIDE:
+        return title
+    # 最近邻放大保留小字号的笔画。原图识别失败时，仍可在整个头部找标题。
+    enlarged = crop.repeat(2, axis=0).repeat(2, axis=1)
+    retry = _title_line(ocr, enlarged, left_only=not short)
+    if not retry or retry[2] < _TITLE_CONFIDENCE:
+        return title
+    alternate = clean_ocr_title(retry[1])
+    if not short:
+        return alternate
+
+    # 只采用结构一致、置信度至多低一个百分点的重读，保留标题中的数字或符号。
+    second = _SHORT_CJK_TITLE.fullmatch(alternate)
+    if (second and len(short[1]) == len(second[1]) and short[2] == second[2]
+            and retry[2] >= score - 0.01
+            and sum(a != b for a, b in zip(short[1], second[1])) <= 1):
+        return alternate
+    return title
 
 
 def who_said(chat, box, app: ChatApp = DEFAULT):

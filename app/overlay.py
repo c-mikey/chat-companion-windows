@@ -1916,9 +1916,7 @@ class Overlay:
         if not self._capture_on or not self._host_visible:
             return False
         chat = self.current_chat()
-        if chat and settings.is_chat_reply_muted(chat):
-            return False
-        return True
+        return bool(chat) and not settings.is_chat_reply_muted(chat)
 
     def _show_lyrics_bar(self, *, force_toast: bool = False):
         if not self._host_visible:
@@ -2056,8 +2054,6 @@ class Overlay:
         return self._shown
 
     def set_chat(self, title: str):
-        if not title:
-            return
         changed = title != self._shown or title != self._chat
         self._chat = title
         self._shown = title
@@ -2069,7 +2065,7 @@ class Overlay:
                 self.log(entry)
             self._refresh_rail_buttons()
             self.settings_win.refresh_sync_summary()
-            cached = self.result_of(title) if self.result_of else None
+            cached = self.result_of(title) if title and self.result_of else None
             self.show_cached(cached)
 
     def set_targets(self, chat: str, senders: list[str], current: str | None):

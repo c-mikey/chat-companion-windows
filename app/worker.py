@@ -8,9 +8,9 @@ import traceback
 
 import numpy as np
 
-from app import chatapps, moments
+from app import chatapps, moments, settings
 from app.capture import Capture, chat_area, unminimize
-from app.ocr import Reader, _engine as ocr_engine, read_title, similar
+from app.ocr import Reader, _engine as ocr_engine, read_title
 
 
 def _err(q):
@@ -74,6 +74,9 @@ def run(q, hwnd, enabled, debug_on, app_key=None):
                 reader, lines = None, []  # 调试视图要用，消息区没认出来时就是空的
                 area = chat_area(full)  # 每次停稳都重算：拖完窗口微信布局会晚一拍才铺好，只按尺寸变化算一次会锁死
                 if area is None:
+                    if title:
+                        title, head = "", None
+                        q.put(("chat", title))
                     if not warned:
                         q.put(("status", "消息区认不出来（窗口太小？）"))
                         warned = True
@@ -120,8 +123,8 @@ def run(q, hwnd, enabled, debug_on, app_key=None):
                                         q.put(("moment_close",))
 
                     if in_moments:
-                        if title != "朋友圈":
-                            title = "朋友圈"
+                        if title != settings.MOMENTS_TITLE:
+                            title = settings.MOMENTS_TITLE
                             head = None
                             q.put(("chat", title))
                         cbox = moments.find_comment_box(full, x0, x1)
@@ -160,20 +163,24 @@ def run(q, hwnd, enabled, debug_on, app_key=None):
                     else:
                         crop = full[y_pane:y0, x0:x1]  # 头部：会话名在这里
                         if head is None or not np.array_equal(crop, head):  # 名字没动就别白跑一次 OCR
-                            head = crop
-                            name = read_title(crop, app)
-                            # OCR 抖一下（「小分队」↔「小分认」）不能分裂出一个新会话
-                            name = next((k for k in readers if similar(k, name)), name) if name else ""
-                            # ponytail: 认不出就沿用上次；开头就认不出给个占位名，总比把消息全丢了强
-                            name = name or title or "当前会话"
+                            # 标题必须精确匹配。识别失败时清空旧会话，下一帧重试。
+                            try:
+                                name = settings.conversation_name(read_title(crop, app))
+                            except Exception:
+                                _err(q)
+                                name = ""
+                            head = crop.copy() if name else None
                             if name != title:
                                 title = name
                                 q.put(("chat", title))
-                        reader = readers.setdefault(title, Reader(app))
-                        lines = reader.read(full[y0:y1, x0:x1], bg)
-                        new = reader.new_lines(lines)
-                        if new:
-                            q.put(("lines", title, new, rect))
+                        if title:
+                            if title not in readers:
+                                readers[title] = Reader(app)
+                            reader = readers[title]
+                            lines = reader.read(full[y0:y1, x0:x1], bg)
+                            new = reader.new_lines(lines)
+                            if new:
+                                q.put(("lines", title, new, rect))
                 if debug_on.is_set():
                     q.put(("debug", _packet(full, area, title, reader, lines)))
         except Exception:

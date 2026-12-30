@@ -12,6 +12,7 @@ import json
 import os
 import sys  # 只为下面这一处：打包后 __file__ 指向临时解包目录，config.json 得放在 exe 旁边才存得住
 
+from app.chat_titles import saved_title
 from core.providers import CUSTOM, DRAFT_PROVIDERS, JEV_ENV, JEV_PROVIDERS, LEGACY, LLM_ENV
 
 _ROOT = (os.path.dirname(sys.executable) if getattr(sys, "frozen", False)
@@ -55,23 +56,37 @@ def _read(name: str, default=None):
     return default if value is None else value
 
 
+def chat_aliases() -> dict[str, str]:
+    """只使用本机明确确认的全名对应关系，禁止串联、循环或映射到朋友圈。"""
+    raw = _read("chat_aliases")
+    if not isinstance(raw, dict):
+        return {}
+    pairs = {saved_title(k): saved_title(v) for k, v in raw.items() if isinstance(v, str)}
+    return {k: v for k, v in pairs.items()
+            if k and v and MOMENTS_TITLE not in (k, v) and v not in pairs}
+
+
+def resolve_title(title: str | None, aliases: dict[str, str] | None = None) -> str:
+    name = saved_title(title)
+    if not name or name == MOMENTS_TITLE:
+        return name
+    if aliases is None:
+        aliases = chat_aliases()
+    return aliases.get(name, name)
+
+
 def conversation_name(title: str | None) -> str:
     """挂耳也用标题标识朋友圈，只有普通对话才有会话名。"""
-    name = str(title or "").strip()
+    name = resolve_title(title)
     return "" if name == MOMENTS_TITLE else name
 
 
 def _chat_names(raw) -> list[str]:
     if not isinstance(raw, list):
         return []
-    seen: set[str] = set()
-    out: list[str] = []
-    for item in raw:
-        s = conversation_name(item)
-        if s and s not in seen:
-            seen.add(s)
-            out.append(s)
-    return out
+    aliases = chat_aliases()
+    names = (resolve_title(item, aliases) for item in raw)
+    return list(dict.fromkeys(name for name in names if name and name != MOMENTS_TITLE))
 
 
 def relationship() -> str:
@@ -80,25 +95,29 @@ def relationship() -> str:
 
 def chat_relationships() -> dict[str, str]:
     """按会话记住的专属对话关系映射：{会话名: 关系值}。"""
-    raw = _read("chat_relationships", {})
+    return _relationships(_read("chat_relationships", {}))
+
+
+def _relationships(raw) -> dict[str, str]:
     if not isinstance(raw, dict):
         return {}
+    aliases = chat_aliases()
     out: dict[str, str] = {}
     for k, v in raw.items():
-        ks, vs = str(k or "").strip(), str(v or "").strip()
-        if ks and vs:
+        ks, vs = resolve_title(k, aliases), str(v or "").strip()
+        if ks and vs and (ks not in out or ks == k):
             out[ks] = vs
     return out
 
 
 def has_chat_relationship(chat_name: str | None) -> bool:
-    title = str(chat_name or "").strip()
+    title = resolve_title(chat_name)
     return bool(title) and title in chat_relationships()
 
 
 def relationship_for(chat_name: str | None) -> str:
     """读取指定会话生效的关系：优先返回该会话记住的专属关系，未设则回退全局默认关系。"""
-    title = str(chat_name or "").strip()
+    title = resolve_title(chat_name)
     if title:
         per = chat_relationships().get(title)
         if per:
@@ -108,7 +127,7 @@ def relationship_for(chat_name: str | None) -> str:
 
 def set_chat_relationship(chat_name: str, rel: str | None) -> dict[str, str]:
     """按会话记住或清除专属关系，立即落盘至 config.json。"""
-    title = str(chat_name or "").strip()
+    title = resolve_title(chat_name)
     cur = chat_relationships()
     if not title:
         return cur
@@ -284,7 +303,7 @@ def moments_comments() -> bool:
 
 
 def is_chat_reply_muted(chat_name: str) -> bool:
-    title = str(chat_name or "").strip()
+    title = resolve_title(chat_name)
     if title == MOMENTS_TITLE:
         return not moments_comments()
     if not title:
@@ -296,7 +315,7 @@ def is_chat_reply_muted(chat_name: str) -> bool:
 
 def set_chat_reply_muted(chat_name: str, muted: bool) -> list[str]:
     """即时开/关某个会话的伴聊状态，并同步维护白/黑名单写回 config.json。"""
-    title = str(chat_name or "").strip()
+    title = resolve_title(chat_name)
     cur_muted = muted_reply_chats()
     if title == MOMENTS_TITLE:
         save(moments_comments_on=not muted)
@@ -499,14 +518,7 @@ def save(relationship_text: str | None = None, context_n: int | None = None, *,
     muted_sync = muted_sync_chats() if muted_sync_chats_list is None else _chat_names(muted_sync_chats_list)
     enabled_reply = enabled_reply_chats() if enabled_reply_chats_list is None else _chat_names(enabled_reply_chats_list)
     muted = muted_reply_chats() if muted_reply_chats_list is None else _chat_names(muted_reply_chats_list)
-    if chat_relationships_map is None:
-        chat_rels = chat_relationships()
-    else:
-        chat_rels = {
-            str(k).strip(): str(v).strip()
-            for k, v in chat_relationships_map.items()
-            if str(k or "").strip() and str(v or "").strip()
-        }
+    chat_rels = chat_relationships() if chat_relationships_map is None else _relationships(chat_relationships_map)
 
     data = {
         # 关系为空 = 只改别的开关（调试视图/同步开关那种单项保存），别把它写没了
@@ -538,6 +550,7 @@ def save(relationship_text: str | None = None, context_n: int | None = None, *,
         "muted_sync_chats": muted_sync,
         "enabled_reply_chats": enabled_reply,
         "muted_reply_chats": muted,
+        "chat_aliases": chat_aliases(),
         "chat_relationships": chat_rels,
     }
     lang = _read("lang") if lang_text is None else lang_text.strip().lower()

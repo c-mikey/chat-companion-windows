@@ -3,6 +3,7 @@
 import ctypes
 import os
 import sys
+import threading
 import time
 from ctypes import wintypes
 
@@ -11,6 +12,7 @@ import numpy as np
 from app import chatapps
 
 u32 = ctypes.windll.user32
+_HEADER_HEIGHT = 60
 
 
 def find_chat_hwnd(want=None):
@@ -78,7 +80,7 @@ def unminimize(hwnd):
     return True
 
 
-def chat_area(full, header_h=60):
+def chat_area(full, header_h=_HEADER_HEIGHT):
     """消息列表区 (x0, y_top, x1, y_in, 面板底色, y_pane)，全靠像素锚点，不写死坐标，深浅主题通用：
     - 面板底色 = 右半边最常见的颜色（抽样算，全量 np.unique 在 2560 宽的图上要半秒）
     - 面板左/右边界 = 第一/最后一根「底色占比 > 30%」的列（联系人列表是另一种底色，占比 0）
@@ -118,8 +120,9 @@ class Capture:
         from windows_capture import WindowsCapture
 
         self.settle, self.max_wait = settle, max_wait
-        self.shape = self.area = self.last = self.pending = None
+        self.shape = self.area = self._last_frame = self.pending = None
         self.t = self.t0 = 0.0
+        self._pending_lock = threading.Lock()
         # Win11 (build >= 22000) 支持关闭系统自带的粗黄框（draw_border=False），
         # 改由我们自绘纤细的蓝紫渐变微光边框；Win10 2004 以下自动回退 None，绝不抛错。
         win_build = getattr(sys.getwindowsversion(), "build", 0) if sys.platform == "win32" else 0
@@ -140,28 +143,39 @@ class Capture:
             self.shape, self.area = full.shape, chat_area(full)
         if self.area is None:
             return
-        x0, y0, x1, y1 = self.area[:4]  # 拿上一次的消息区做 diff 就够了，光标闪烁在输入框里，不算变化
-        # ponytail: diff 不含头部——公告条会滚动，带上它就永远停不稳。切会话时消息区必然也变，照样出帧。
-        chat = full[y0:y1, x0:x1]
-        if self.last is not None and np.array_equal(chat, self.last):
-            return
-        self.last = chat
-        if self.pending is None:
-            self.t0 = time.perf_counter()
-        self.pending, self.t = full, time.perf_counter()
+        x0, y0, x1, y1, _, y_pane = self.area
+        # 标题取头部左侧，避开下方滚动公告和右侧工具按钮。
+        title_bottom = min(y0, y_pane + _HEADER_HEIGHT)
+        title_right = x1 - min((x1 - x0) // 4, 2 * _HEADER_HEIGHT)
+        title = np.s_[y_pane:title_bottom, x0:title_right]
+        chat = np.s_[y0:y1, x0:x1]
+        previous, self._last_frame = self._last_frame, full
+        changed = (
+            previous is None or previous.shape != full.shape
+            or not np.array_equal(full[title], previous[title])
+            or not np.array_equal(full[chat], previous[chat])
+        )
+        with self._pending_lock:
+            if changed:
+                self.t = time.perf_counter()
+                if self.pending is None:
+                    self.t0 = self.t
+            if changed or self.pending is not None:
+                self.pending = full
 
     def on_closed(self):
         pass
 
     def settled(self):
         """停稳了就返回整帧，否则 None。"""
-        if self.pending is None:
-            return None
-        now = time.perf_counter()
-        if now - self.t < self.settle and now - self.t0 < self.max_wait:
-            return None
-        full, self.pending = self.pending, None
-        return full
+        with self._pending_lock:
+            if self.pending is None:
+                return None
+            now = time.perf_counter()
+            if now - self.t < self.settle and now - self.t0 < self.max_wait:
+                return None
+            full, self.pending = self.pending, None
+            return full
 
     def alive(self):
         return not self.ctl.is_finished()

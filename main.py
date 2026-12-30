@@ -64,6 +64,8 @@ def fill_reply(text):
     if state["hwnd"] is None:
         raise RuntimeError(T("未找到聊天窗口，请确认已经打开"))
     cur_chat = ov.current_chat()
+    if not cur_chat:
+        raise RuntimeError("尚未识别到会话，请稍后再试")
     # 朋友圈模式：直接精准填入当前绿色评论文本框，绝不加 @ 前缀、绝不误触发送
     if cur_chat == "朋友圈" and state.get("moment") and state["moment"].get("box"):
         fill_box(state["hwnd"], state["moment"]["box"], text)
@@ -398,7 +400,7 @@ def drain():
         if kind == "chat":
             state["chat"] = msg[1]
             ov.set_chat(msg[1])
-            ov.set_sample_count(style_sample_count(list(chat_of(msg[1])["history"])))
+            ov.set_sample_count(style_sample_count(list(chat_of(msg[1])["history"])) if msg[1] else 0)
             continue
         if kind == "debug":
             if dbg is not None:

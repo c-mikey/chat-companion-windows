@@ -11,6 +11,9 @@ import ctypes
 import json
 import os
 import sys  # 只为下面这一处：打包后 __file__ 指向临时解包目录，config.json 得放在 exe 旁边才存得住
+import tempfile
+import unicodedata
+from threading import Lock
 
 from app.chat_titles import saved_title
 from core.providers import CUSTOM, DRAFT_PROVIDERS, JEV_ENV, JEV_PROVIDERS, LEGACY, LLM_ENV
@@ -18,6 +21,7 @@ from core.providers import CUSTOM, DRAFT_PROVIDERS, JEV_ENV, JEV_PROVIDERS, LEGA
 _ROOT = (os.path.dirname(sys.executable) if getattr(sys, "frozen", False)
          else os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 _CONFIG = os.path.join(_ROOT, "config.json")
+_CONFIG_IO_LOCK = Lock()
 MOMENTS_TITLE = "朋友圈"
 _DEFAULT_RELATIONSHIP = "friends"
 _DEFAULT_CONTEXT = 15  # 群聊语境需要略宽的上下文窗口（3~30）
@@ -44,13 +48,42 @@ _DEFAULT_DRAFT = "deepseek"
 _DEFAULT_THEME = "light"
 _DEFAULT_UPDATE_REPO = "c-mikey/chat-companion-windows"
 _DEFAULT_COLLECTED_DIR = os.path.join(os.path.expanduser("~"), "JevChat-collected")
+_CHAT_ROSTER_PAIRS = (("sync_chats", "muted_sync_chats"), ("enabled_reply_chats", "muted_reply_chats"))
+
+
+def _load_config() -> dict:
+    try:
+        with _CONFIG_IO_LOCK, open(_CONFIG, encoding="utf-8") as f:
+            data = json.load(f)
+    except FileNotFoundError:
+        return {}
+    except ValueError as exc:
+        raise ValueError("本机设置文件格式有误，无法保存。") from exc
+    if not isinstance(data, dict):
+        raise ValueError("本机设置文件格式有误，无法保存。")
+    return data
+
+
+def _write_config(data: dict) -> None:
+    directory = os.path.dirname(os.path.abspath(_CONFIG))
+    tmp = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", errors="backslashreplace", dir=directory,
+                                         prefix=os.path.basename(_CONFIG) + ".", suffix=".tmp", delete=False) as f:
+            tmp = f.name
+            json.dump(data, f, ensure_ascii=False, indent=2)
+        with _CONFIG_IO_LOCK:
+            os.replace(tmp, _CONFIG)
+        tmp = None
+    finally:
+        if tmp is not None:
+            os.unlink(tmp)
 
 
 def _read(name: str, default=None):
     """读 config.json 里的一个字段；每次都重新读文件，改设置不用重启进程。"""
     try:
-        with open(_CONFIG, encoding="utf-8") as f:
-            value = json.load(f).get(name)
+        value = _load_config().get(name)
     except (OSError, ValueError):
         return default
     return default if value is None else value
@@ -58,7 +91,10 @@ def _read(name: str, default=None):
 
 def chat_aliases() -> dict[str, str]:
     """只使用本机明确确认的全名对应关系，禁止串联、循环或映射到朋友圈。"""
-    raw = _read("chat_aliases")
+    return _chat_aliases(_read("chat_aliases"))
+
+
+def _chat_aliases(raw) -> dict[str, str]:
     if not isinstance(raw, dict):
         return {}
     pairs = {saved_title(k): saved_title(v) for k, v in raw.items() if isinstance(v, str)}
@@ -98,16 +134,104 @@ def chat_relationships() -> dict[str, str]:
     return _relationships(_read("chat_relationships", {}))
 
 
-def _relationships(raw) -> dict[str, str]:
+def _relationships(raw, aliases: dict[str, str] | None = None) -> dict[str, str]:
     if not isinstance(raw, dict):
         return {}
-    aliases = chat_aliases()
+    if aliases is None:
+        aliases = chat_aliases()
     out: dict[str, str] = {}
     for k, v in raw.items():
         ks, vs = resolve_title(k, aliases), str(v or "").strip()
         if ks and vs and (ks not in out or ks == k):
             out[ks] = vs
     return out
+
+
+class ChatNameConflict(ValueError):
+    """目标正式名称已存在，需要确认合并。"""
+
+
+def _checked_chat_name(value: str, *, strict: bool = False) -> str:
+    if not isinstance(value, str):
+        raise ValueError("请输入会话名。")
+    if strict and any(unicodedata.category(char) in {"Cc", "Cf", "Cs", "Zl", "Zp"} and char not in "\u200c\u200d"
+                      for char in value):
+        raise ValueError("会话名不能包含换行或控制字符。")
+    name = value.strip()
+    saved = saved_title(name)
+    if not saved or saved in (MOMENTS_TITLE, "当前会话"):
+        raise ValueError("请输入普通会话的完整名称。")
+    if strict and saved != name:
+        raise ValueError("请去掉识别出的群人数和搜索图标，填写完整会话名。")
+    return saved
+
+
+def _rename_roster(raw: list, names: list[str], old: str, new: str, keep: str) -> list:
+    result = []
+    added = False
+    for item, name in zip(raw, names):
+        if name in (old, new):
+            if name == keep and not added:
+                result.append(new)
+                added = True
+        else:
+            result.append(item)
+    return result
+
+
+def correct_chat_name(old: str, new: str, *, merge: bool = False) -> str:
+    """修正本机正式会话名，并在一次保存中迁移该会话的设置。"""
+    old, new = _checked_chat_name(old), _checked_chat_name(new, strict=True)
+    if old == new:
+        raise ValueError("新会话名和当前名称相同。")
+
+    data = _load_config()
+    raw_aliases = data.get("chat_aliases")
+    if raw_aliases is not None and not isinstance(raw_aliases, dict):
+        raise ValueError("本机旧名设置格式有误，无法更正。")
+    aliases = _chat_aliases(raw_aliases)
+    if old in aliases:
+        raise ValueError(f"会话名已改为“{aliases[old]}”，请刷新后重试。")
+    if new in aliases and aliases[new] != old:
+        raise ValueError(f"“{new}”是另一个会话的旧名，请使用它的正式名称“{aliases[new]}”。")
+
+    rosters = {key: data.get(key) for pair in _CHAT_ROSTER_PAIRS for key in pair}
+    names = {key: [resolve_title(item, aliases) for item in raw] if isinstance(raw, list) else []
+             for key, raw in rosters.items()}
+    raw_relationships = data.get("chat_relationships")
+    relationship_names = ({key: resolve_title(key, aliases) for key in raw_relationships}
+                          if isinstance(raw_relationships, dict) else {})
+    target_exists = (new in aliases.values() or any(new in roster for roster in names.values())
+                     or new in relationship_names.values())
+    if target_exists and merge is not True:
+        raise ChatNameConflict(f"会话“{new}”已存在，请确认合并。")
+
+    for pair in _CHAT_ROSTER_PAIRS:
+        keep = new if any(new in names[key] for key in pair) else old
+        for key in pair:
+            if old in names[key] or new in names[key]:
+                data[key] = _rename_roster(rosters[key], names[key], old, new, keep)
+
+    if old in relationship_names.values() or new in relationship_names.values():
+        relationships = _relationships(raw_relationships, aliases)
+        relationship = relationships.get(new) or relationships.get(old)
+        data["chat_relationships"] = {key: value for key, value in raw_relationships.items()
+                                      if relationship_names[key] not in (old, new)}
+        if relationship:
+            data["chat_relationships"][new] = relationship
+
+    renamed = {alias: new for alias, name in aliases.items() if name == old and alias != new}
+    renamed[old] = new
+    affected = renamed.keys() | {new}
+    stored = {alias: name for alias, name in (raw_aliases or {}).items() if saved_title(alias) not in affected}
+    stored.update(renamed)
+    expected = {alias: name for alias, name in aliases.items() if alias not in affected}
+    expected.update(renamed)
+    if _chat_aliases(stored) != expected:
+        raise ValueError("本机旧名设置有冲突，无法更正。")
+    data["chat_aliases"] = stored
+    _write_config(data)
+    return new
 
 
 def has_chat_relationship(chat_name: str | None) -> bool:
@@ -491,6 +615,7 @@ def save(relationship_text: str | None = None, context_n: int | None = None, *,
          moments_vision_on: bool | None = None,
          moments_comments_on: bool | None = None) -> None:
     """每个参数为空/None = 保留当前值。两把 key 写进程环境 + HKCU\\Environment，不写任何文件。"""
+    data = _load_config()
     jev = jev_provider_text if jev_provider_text in JEV_PROVIDERS else jev_provider()
     draft = draft_provider_text if draft_provider_text in DRAFT_PROVIDERS else draft_provider()
     # 没重填就把老变量里的值抄进新名字，迁移一次性做完（_get_key 已经退回读过老的了）
@@ -507,8 +632,6 @@ def save(relationship_text: str | None = None, context_n: int | None = None, *,
     keep = lambda new, name: str(_read(name) or "") if new is None else str(new).strip()
     flag = lambda new, now: now() if new is None else bool(new)
 
-    # 整个 dict 必须在 open(..., "w") **之前**拼好：open 一上来就把文件截断，
-    # 之后再 _read() 读到的是空文件，None 那几项就不是「保留」而是被清空了。
     raw_theme = str(theme_text).strip().lower() if theme_text is not None else ""
     theme_val = theme() if theme_text is None else (raw_theme if raw_theme in ("light", "dark", "auto") else "light")
     mode_val = connection_mode() if connection_mode_text is None else ("cli" if str(connection_mode_text).strip().lower() == "cli" else "api")
@@ -520,7 +643,7 @@ def save(relationship_text: str | None = None, context_n: int | None = None, *,
     muted = muted_reply_chats() if muted_reply_chats_list is None else _chat_names(muted_reply_chats_list)
     chat_rels = chat_relationships() if chat_relationships_map is None else _relationships(chat_relationships_map)
 
-    data = {
+    data.update({
         # 关系为空 = 只改别的开关（调试视图/同步开关那种单项保存），别把它写没了
         "relationship": relationship_text or relationship(), "context": n,
         "style": keep(style_text, "style"),
@@ -550,11 +673,9 @@ def save(relationship_text: str | None = None, context_n: int | None = None, *,
         "muted_sync_chats": muted_sync,
         "enabled_reply_chats": enabled_reply,
         "muted_reply_chats": muted,
-        "chat_aliases": chat_aliases(),
         "chat_relationships": chat_rels,
-    }
+    })
     lang = _read("lang") if lang_text is None else lang_text.strip().lower()
     if lang is not None:
         data["lang"] = lang
-    with open(_CONFIG, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=2)
+    _write_config(data)

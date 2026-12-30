@@ -39,6 +39,7 @@ def run(q, hwnd, enabled, debug_on, app_key=None):
     app = chatapps.get(app_key)
     cap = None
     readers = {}  # {会话名: Reader}，一个会话一套去重状态
+    aliases = {}
     title, head = "", None  # 当前会话名 / 上一帧的头部像素
     last_area = None  # 上次发给父进程的 4 元组，变了才再发一次
     last_host_theme = None  # 上次根据聊天窗底色亮度算出的主题（"light" | "dark"）
@@ -161,6 +162,20 @@ def run(q, hwnd, enabled, debug_on, app_key=None):
                                 last_moment_box = None
                                 q.put(("moment_close",))
                     else:
+                        # 更正时标题像素不变，沿用已读消息，避免把整屏旧消息再同步一遍。
+                        current_aliases = settings.chat_aliases()
+                        if current_aliases != aliases:
+                            aliases = current_aliases
+                            for old, new in aliases.items():
+                                previous = readers.pop(old, None)
+                                if previous is not None:
+                                    if new in readers:
+                                        previous.seen = (readers[new].seen + previous.seen)[-Reader.SEEN_LIMIT:]
+                                    readers[new] = previous
+                            corrected = settings.resolve_title(title, aliases)
+                            if corrected != title:
+                                title = corrected
+                                q.put(("chat", title))
                         crop = full[y_pane:y0, x0:x1]  # 头部：会话名在这里
                         if head is None or not np.array_equal(crop, head):  # 名字没动就别白跑一次 OCR
                             # 标题必须精确匹配。识别失败时清空旧会话，下一帧重试。

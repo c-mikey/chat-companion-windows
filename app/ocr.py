@@ -136,6 +136,8 @@ def similar(a, b):
 class Reader:
     """一个会话一个 Reader：lh/seen 各自算各自的，切走再切回来不会把旧消息当新的重报一遍。"""
 
+    SEEN_LIMIT = 500
+
     def __init__(self, app: ChatApp = DEFAULT):
         self.app = app
         self.ocr = _engine(app)
@@ -200,7 +202,7 @@ class Reader:
         floor = max(known_y) if known_y else -1
         new = [(w, n, t) for w, n, t, y in lines if y > floor and not self._seen(w, n, t)]
         self.seen.extend((w, n, t) for w, n, t, _ in lines if not self._seen(w, n, t))
-        del self.seen[:-500]
+        del self.seen[:-self.SEEN_LIMIT]
         return new
 
     def _seen(self, who, name, text):

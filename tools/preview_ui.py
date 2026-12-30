@@ -196,6 +196,8 @@ def main() -> int:
     with patch("core.jev_client.list_models", fake_jev_models), patch(
             "core.llm.list_models", fake_llm_models), patch.multiple(
         settings,
+        _load_config=demo_settings.copy,
+        _write_config=demo_settings.update,
         has_key=lambda: bool(demo_settings["jev_key"]),
         has_jev_key=lambda: bool(demo_settings["jev_key"]),
         has_llm_key=lambda: bool(demo_settings["llm_key"]),

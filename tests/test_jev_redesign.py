@@ -255,11 +255,63 @@ def test_cli_agents_and_group_bystander():
     print("[PASS] CLI Agent 检测、代理注入、进程树防死锁与群聊旁观视角自测通过")
 
 
+def _check_settings_lists(ov):
+    """长名单不挤压设置区，搜索、挂耳切换和默认策略即时生效。"""
+    from PySide6.QtCore import Qt
+    from PySide6.QtTest import QTest
+
+    sw = ov.settings_win
+    with tempfile.TemporaryDirectory() as tmp, patch.object(settings, "_CONFIG", os.path.join(tmp, "config.json")):
+        ov.open_settings(tab=0)
+        sw.resize(sw.minimumSize())
+        ov.app.processEvents()
+        assert not sw.syncListButton.isEnabled() and not sw.replyListButton.isEnabled()
+        before = (sw.feed.size(), sw.syncListButton.geometry(), sw.replyListButton.geometry())
+        names = [f"产品协作会议 · 第 {i:03d} 组" for i in range(499)]
+        long_name = "Team [X] " + "讨论组" * 30
+        settings.save(sync_chats_list=names + [long_name], enabled_reply_chats_list=["读书会"],
+                      muted_sync_chats_list=["静音群"], muted_reply_chats_list=["活动群"])
+        ov.set_chat(long_name)
+        ov.app.processEvents()
+        assert (sw.feed.size(), sw.syncListButton.geometry(), sw.replyListButton.geometry()) == before
+        assert "…" in sw.curChatLabel.text() and long_name in sw.curChatLabel.toolTip()
+        assert "500 个会话" in sw.syncListButton.count.text()
+        QTest.mouseClick(sw.syncListButton, Qt.LeftButton)
+        ov.app.processEvents()
+        view = sw.chatList
+        assert view.isVisible() and not sw.listSearch.hasFocus()
+        assert view.model().rowCount() == 500 and view.verticalScrollBar().maximum() > 0
+        view.scrollToBottom()
+        last = view.model().index(499, 0)
+        assert view.viewport().rect().intersects(view.visualRect(last))
+        assert last.data() == long_name and long_name in last.data(Qt.ToolTipRole)
+        QTest.mouseClick(sw.listSearch, Qt.LeftButton)
+        QTest.keyClicks(sw.listSearch, "team [x]")
+        assert view.model().rowCount() == 1 and view.model().index(0, 0).data() == long_name
+        ov._set_chat_synced(long_name, False)
+        assert sw.listEmpty.isVisible() and "499 个会话" in sw.syncListButton.count.text()
+        QTest.keyClick(sw.listSearch, Qt.Key_Escape)
+        assert sw.replyListButton.isVisible()
+        QTest.mouseClick(sw.replyListButton, Qt.LeftButton)
+        assert not sw.listSearch.text() and view.model().index(0, 0).data() == "读书会"
+        QTest.mouseClick(sw.listBack, Qt.LeftButton)
+        sw.defaultCompanionSwitch.setChecked(True)
+        sw.defaultSyncSwitch.setChecked(True)
+        assert sw.syncListButton.text() == "已关闭同步" and sw.replyListButton.text() == "已关闭伴聊"
+        QTest.mouseClick(sw.replyListButton, Qt.LeftButton)
+        assert view.model().index(0, 0).data() == "活动群"
+        QTest.mouseClick(sw._nav_items[3], Qt.LeftButton)
+        QTest.mouseClick(sw._nav_items[0], Qt.LeftButton)
+        assert sw.syncListButton.isVisible() and not view.isVisible()
+
+
 def test_qt_ui_v2_smoke():
     """验证后台常驻、原生 Windows 设置页标题栏、导航点击切换、流线侧耳与待发保护。"""
     import ctypes
     from PySide6.QtCore import Qt
     from PySide6.QtTest import QTest
+    from PySide6.QtWidgets import QComboBox, QLineEdit, QSpinBox
+    from win32com.propsys import propsys, pscon
     from app.overlay import Overlay
 
     # 校验 64 位 Win32 句柄签名已正确声明
@@ -287,6 +339,14 @@ def test_qt_ui_v2_smoke():
                 assert not sw.testAttribute(Qt.WA_TranslucentBackground)
                 assert not hasattr(sw, "traffic")
                 assert not hasattr(sw, "languageBox")
+                app_id = ctypes.c_wchar_p()
+                assert ctypes.windll.shell32.GetCurrentProcessExplicitAppUserModelID(ctypes.byref(app_id)) == 0
+                try:
+                    assert app_id.value == "Jev.ChatCompanion.Windows"
+                finally:
+                    ctypes.windll.ole32.CoTaskMemFree(app_id)
+                assert not ov.app.windowIcon().isNull()
+                assert sw.windowIcon().cacheKey() == ov.app.windowIcon().cacheKey()
 
                 # 支持直接定位到指定标签页（首次无配置自动跳 Tab 2「模型与 Agent」）
                 ov.open_settings(tab=2)
@@ -295,6 +355,10 @@ def test_qt_ui_v2_smoke():
                 assert sw.stack.currentIndex() == 2
                 assert sw.width() >= 800
                 assert sw.stack.count() == 4
+                store = propsys.SHGetPropertyStoreForWindow(int(sw.winId()))
+                assert store.GetValue(pscon.PKEY_AppUserModel_RelaunchDisplayNameResource).GetValue() == "Jev 伴聊"
+                assert store.GetValue(pscon.PKEY_AppUserModel_RelaunchIconResource).GetValue() == str(ROOT / "app" / "jev.ico") + ",0"
+                assert str(ROOT / "main.py") in store.GetValue(pscon.PKEY_AppUserModel_RelaunchCommand).GetValue()
 
                 # 全部拨动开关必须拨完即落盘生效，无需再点保存
                 sw.thinkingSwitch.setChecked(True)
@@ -318,6 +382,25 @@ def test_qt_ui_v2_smoke():
                     assert sw.stack.currentIndex() == idx
                     assert sw.pageTitle.text() == expected_titles[idx]
                     assert sw._nav_items[idx].isChecked() is True
+                    assert not isinstance(sw.focusWidget(), (QLineEdit, QComboBox, QSpinBox))
+
+                QTest.mouseClick(sw.dirEdit, Qt.LeftButton)
+                assert sw.focusWidget() is sw.dirEdit
+                QTest.mouseClick(sw._nav_items[3], Qt.LeftButton)
+                assert sw.focusWidget() is not sw.repoEdit
+                QTest.keyClick(sw.focusWidget(), Qt.Key_Tab)
+                assert sw.focusWidget() is sw.repoEdit
+                QTest.keyClick(sw.repoEdit, Qt.Key_End)
+                QTest.keyClicks(sw.repoEdit, "-test")
+                assert sw.repoEdit.text().endswith("-test")
+                sw.hide()
+                assert store.GetValue(pscon.PKEY_AppUserModel_ID).GetValue() is None
+                ov.open_settings()
+                ov.app.processEvents()
+                assert store.GetValue(pscon.PKEY_AppUserModel_ID).GetValue() == "Jev.ChatCompanion.Windows"
+                assert sw.focusWidget() is not sw.repoEdit
+                QTest.mouseClick(sw.repoEdit, Qt.LeftButton)
+                assert sw.focusWidget() is sw.repoEdit
 
                 # 3b. 验证「模型与 Agent」二选一手风琴切换 + 深度思考在大框内两卡之外 + 独立 Jev 开关
                 QTest.mouseClick(sw._nav_items[2], Qt.LeftButton)
@@ -479,6 +562,7 @@ def test_qt_ui_v2_smoke():
                 # 恢复默认关系后清除会话覆盖
                 ov._apply_chat_relationship("甲方张总", None)
                 assert settings.has_chat_relationship("甲方张总") is False
+                _check_settings_lists(ov)
             finally:
                 if ov.tray is not None:
                     ov.tray.hide()
@@ -518,6 +602,7 @@ def test_packaging_fill_and_hygiene():
     assert "wechat-mp.png" not in spec_text
     assert 'NAME = "chat-companion-windows"' in spec_text
     assert 'icon="app/jev.ico"' in spec_text
+    assert '("app/jev.ico", "app")' in spec_text
     for mod in ("app.collector", "app.moments", "app.persona", "app.settings_win",
                 "app.single_instance", "app.window_track", "core.cli_agents"):
         assert mod in spec_text, f"jev.spec 漏收模块: {mod}"

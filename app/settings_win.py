@@ -12,15 +12,17 @@ from __future__ import annotations
 
 import os
 import threading
+from html import escape
 from types import SimpleNamespace
 
-from PySide6.QtCore import QObject, QPointF, QRectF, Qt, Signal
+from PySide6.QtCore import QObject, QPointF, QRectF, QSortFilterProxyModel, QStringListModel, Qt, Signal
 from PySide6.QtGui import (
     QBrush, QColor, QFont, QLinearGradient, QPainter, QPainterPath, QPen,
 )
 from PySide6.QtWidgets import (
     QButtonGroup, QCheckBox, QComboBox, QFileDialog, QFrame, QGridLayout, QHBoxLayout, QLabel,
-    QLineEdit, QPlainTextEdit, QPushButton, QSizePolicy, QSpinBox, QStackedWidget, QVBoxLayout,
+    QLineEdit, QListView, QPlainTextEdit, QPushButton, QSizePolicy, QSpinBox,
+    QStackedWidget, QVBoxLayout,
     QWidget,
 )
 
@@ -571,6 +573,60 @@ class _GroupCard(QFrame):
         return t_lbl
 
 
+class _ChatHeading(QLabel):
+    """长会话名只占一行，不挤压右栏。"""
+
+    def __init__(self):
+        super().__init__()
+        self.setObjectName("sectionLabel")
+        self.setTextFormat(Qt.PlainText)
+        self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self._title = ""
+
+    def set_chat(self, name: str):
+        self._title = f"当前会话：{name or '尚未识别'}"
+        self.setToolTip(f"<qt>{escape(self._title)}</qt>")
+        self._elide()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._elide()
+
+    def _elide(self):
+        self.setText(self.fontMetrics().elidedText(self._title, Qt.ElideRight, self.contentsRect().width()))
+
+
+class _ChatNames(QStringListModel):
+    def data(self, index, role=Qt.DisplayRole):
+        if role == Qt.ToolTipRole:
+            name = super().data(index, Qt.DisplayRole)
+            return f"<qt>{escape(name)}</qt>" if name else None
+        return super().data(index, role)
+
+
+class _ChatListButton(QPushButton):
+    def __init__(self):
+        super().__init__()
+        self.setObjectName("chatListButton")
+        self.setFixedHeight(44)
+        self.names = _ChatNames(self)
+        row = QHBoxLayout(self)
+        row.setContentsMargins(0, 0, 12, 0)
+        self.count = QLabel(self)
+        self.count.setObjectName("chatListCount")
+        self.count.setAttribute(Qt.WA_TransparentForMouseEvents)
+        row.addWidget(self.count, 0, Qt.AlignRight | Qt.AlignVCenter)
+
+    def set_chats(self, title: str, chats: list[str]):
+        if self.names.stringList() != chats:
+            self.names.setStringList(chats)
+        self.setText(title)
+        self.setEnabled(bool(chats))
+        self.setCursor(Qt.PointingHandCursor if chats else Qt.ArrowCursor)
+        self.count.setText(f"{len(chats)} 个会话  <span style='font-size:16px'>›</span>" if chats else "暂无")
+        self.setAccessibleName(f"{title}，{len(chats)} 个会话")
+
+
 class SettingsWindow(QWidget):
     """原生 Windows 标题栏 + Apple HIG 内部视觉规范设置窗（840×588，全高侧栏 + 一屏展示）。"""
 
@@ -649,6 +705,7 @@ class SettingsWindow(QWidget):
         # ---- 右侧内容主画布 ----
         self.contentFrame = QFrame(self.shell)
         self.contentFrame.setObjectName("appleCanvas")
+        self.contentFrame.setFocusPolicy(Qt.ClickFocus)
         rl = QVBoxLayout(self.contentFrame)
         rl.setContentsMargins(24, 16, 24, 14)
         rl.setSpacing(10)
@@ -703,10 +760,18 @@ class SettingsWindow(QWidget):
 
     def showEvent(self, event):
         super().showEvent(event)
+        if not event.spontaneous():
+            self._close_chat_list()
+            window_track.set_taskbar_identity(int(self.winId()))
         try:
             window_track.set_native_dark_titlebar(int(self.winId()), self._theme == "dark")
         except Exception:
             pass
+
+    def hideEvent(self, event):
+        if not event.spontaneous() and self.internalWinId():
+            window_track.set_taskbar_identity(int(self.internalWinId()), clear=True)
+        super().hideEvent(event)
 
     def closeEvent(self, event):
         event.ignore()
@@ -717,6 +782,7 @@ class SettingsWindow(QWidget):
         if not 0 <= idx < len(titles):
             return
         self.stack.setCurrentIndex(idx)
+        self._close_chat_list()
         self.pageTitle.setText(titles[idx])
         for i, item in enumerate(self._nav_items):
             item.setChecked(i == idx)
@@ -764,9 +830,9 @@ class SettingsWindow(QWidget):
         mid.setSpacing(12)
 
         left_col = QVBoxLayout()
-        left_col.setSpacing(7)
-        cp = (12, 6, 12, 6)
-        self.curChatLabel = self._make_lbl("当前会话：尚未识别", "sectionLabel")
+        left_col.setSpacing(8)
+        cp = (12, 8, 12, 8)
+        self.curChatLabel = _ChatHeading()
         left_col.addWidget(self.curChatLabel)
 
         sess_group = _GroupCard(page)
@@ -776,7 +842,7 @@ class SettingsWindow(QWidget):
 
         self.curReplySwitch = self._new_toggle(sess_group)
         self.curReplySwitch.checkedChanged.connect(self._on_cur_reply_toggled)
-        sess_group.add_kv_row("启用伴聊建议", self.curReplySwitch, "按会话记住开关；关闭隐藏提示且零 token", padding=cp)
+        sess_group.add_kv_row("启用伴聊建议", self.curReplySwitch, "关闭后隐藏建议，不调用模型", padding=cp)
 
         self.debugSwitch = self._new_toggle(sess_group)
         self.debugSwitch.checkedChanged.connect(self._debug_toggled)
@@ -789,20 +855,22 @@ class SettingsWindow(QWidget):
         self.defaultCompanionSwitch = self._new_toggle(def_group)
         self.defaultCompanionSwitch.checkedChanged.connect(self._default_companion_toggled)
         def_group.add_kv_row("新对话默认开启伴聊", self.defaultCompanionSwitch,
-                             "关闭 = 默认静默，按需点挂耳「伴聊」", padding=cp)
+                             "关闭时，可在挂耳单独开启伴聊", padding=cp)
 
         self.defaultSyncSwitch = self._new_toggle(def_group)
         self.defaultSyncSwitch.checkedChanged.connect(self._default_sync_toggled)
         def_group.add_kv_row("新对话默认开启同步", self.defaultSyncSwitch,
-                             "关闭 = 默认不落盘，按需点挂耳「同步」", padding=cp)
+                             "关闭时，可在挂耳单独开启同步", padding=cp)
         left_col.addWidget(def_group)
 
-        self.syncedListLabel = self._make_lbl("", "rowSub")
-        self.syncedListLabel.setWordWrap(True)
-        left_col.addWidget(self.syncedListLabel)
-        self.mutedListLabel = self._make_lbl("", "rowSub")
-        self.mutedListLabel.setWordWrap(True)
-        left_col.addWidget(self.mutedListLabel)
+        left_col.addWidget(self._make_lbl("会话名单", "sectionLabel"))
+        lists = _GroupCard(page)
+        self.syncListButton = _ChatListButton()
+        self.replyListButton = _ChatListButton()
+        for button in (self.syncListButton, self.replyListButton):
+            button.clicked.connect(lambda checked=False, b=button: self._open_chat_list(b))
+            lists.add_row(button, padding=(0, 0, 0, 0))
+        left_col.addWidget(lists)
         left_col.addStretch(1)
         mid.addLayout(left_col, 1)
 
@@ -820,7 +888,85 @@ class SettingsWindow(QWidget):
         mid.addLayout(right_col, 1)
 
         lay.addLayout(mid, 1)
-        self.stack.addWidget(page)
+        self.syncPages = QStackedWidget()
+        self.syncPages.addWidget(page)
+        self.syncPages.addWidget(self._build_chat_list())
+        self.stack.addWidget(self.syncPages)
+
+    def _build_chat_list(self):
+        self._active_list: _ChatListButton | None = None
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(10)
+        header = QHBoxLayout()
+        header.setSpacing(10)
+        self.listBack = QPushButton("←  返回", page)
+        self.listBack.setObjectName("appleSecondaryBtn")
+        self.listBack.setFixedHeight(28)
+        self.listBack.setCursor(Qt.PointingHandCursor)
+        self.listBack.clicked.connect(self._close_chat_list)
+        header.addWidget(self.listBack)
+        self.listTitle = self._make_lbl("", "rowTitle")
+        header.addWidget(self.listTitle, 1)
+        self.listSearch = QLineEdit(page)
+        self.listSearch.setObjectName("appleInput")
+        self.listSearch.setPlaceholderText("搜索会话名称")
+        self.listSearch.setClearButtonEnabled(True)
+        self.listSearch.setFixedSize(208, 28)
+        self.listSearch.textChanged.connect(self._filter_chat_list)
+        header.addWidget(self.listSearch)
+        layout.addLayout(header)
+        card = _GroupCard(page)
+        self.listFilter = QSortFilterProxyModel(page)
+        self.listFilter.setFilterCaseSensitivity(Qt.CaseInsensitive)
+        self.chatList = QListView(card)
+        self.chatList.setModel(self.listFilter)
+        self.chatList.setEditTriggers(QListView.NoEditTriggers)
+        self.chatList.setObjectName("chatList")
+        self.chatList.setUniformItemSizes(True)
+        self.chatList.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.chatList.setTextElideMode(Qt.ElideRight)
+        self.listEmpty = self._make_lbl("", "rowSub")
+        self.listEmpty.setAlignment(Qt.AlignCenter)
+        self.listBody = QStackedWidget(card)
+        self.listBody.addWidget(self.chatList)
+        self.listBody.addWidget(self.listEmpty)
+        card.add_row(self.listBody, padding=(6, 6, 6, 6))
+        layout.addWidget(card, 1)
+        return page
+
+    def _open_chat_list(self, button: _ChatListButton):
+        self.listSearch.clear()
+        self._active_list = button
+        self.listFilter.setSourceModel(button.names)
+        self.syncPages.setCurrentIndex(1)
+        self._filter_chat_list()
+        self.listBack.setFocus()
+
+    def _close_chat_list(self):
+        self._active_list = None
+        self.syncPages.setCurrentIndex(0)
+        # 打开设置和切页时停在内容区，单击或 Tab 仍能进入编辑。
+        self.contentFrame.setFocus()
+
+    def keyPressEvent(self, event):
+        if self._active_list and event.key() == Qt.Key_Escape:
+            self._close_chat_list()
+            return
+        super().keyPressEvent(event)
+
+    def _filter_chat_list(self):
+        button = self._active_list
+        if not button:
+            return
+        query = self.listSearch.text().strip()
+        self.listFilter.setFilterFixedString(query)
+        n = self.listFilter.rowCount()
+        count = f"{n} / {button.names.rowCount()}" if query else str(n)
+        self.listTitle.setText(f"{button.text()}（{count}）")
+        self.listEmpty.setText("没有匹配的会话" if query else "暂无会话")
+        self.listBody.setCurrentWidget(self.chatList if n else self.listEmpty)
 
     # ---------- Tab 1: 回复偏好 ----------
     def _build_tab_pref(self):
@@ -1702,6 +1848,16 @@ class SettingsWindow(QWidget):
             f"QComboBox#appleCombo QAbstractItemView {{ background: {pal['card']}; color: {pal['text']}; "
             f"selection-background-color: {pal['accent']}; selection-color: #ffffff; border: 1px solid {pal['card_border']}; }}"
             f"QPlainTextEdit#appleTextArea {{ background: transparent; color: {pal['text']}; border: none; font-size: 11.5px; }}"
+            f"QPushButton#chatListButton {{ background: transparent; border: none; border-radius: 8px; "
+            f"text-align: left; padding-left: 12px; color: {pal['text']}; font-size: 12.5px; font-weight: 500; }}"
+            f"QPushButton#chatListButton:enabled:hover, QPushButton#chatListButton:focus {{ background: {pal['nav_hover']}; }}"
+            f"QPushButton#chatListButton:pressed {{ background: {pal['accent_soft']}; }}"
+            f"QLabel#chatListCount {{ background: transparent; color: {pal['accent']}; font-size: 12px; }}"
+            f"QLabel#chatListCount:disabled {{ color: {pal['text_sec']}; }}"
+            f"QListView#chatList {{ background: transparent; border: none; outline: 0; color: {pal['text']}; font-size: 13px; }}"
+            f"QListView#chatList::item {{ padding: 7px 10px; border-radius: 5px; }}"
+            f"QListView#chatList::item:hover {{ background: {pal['nav_hover']}; }}"
+            f"QListView#chatList::item:selected {{ background: {pal['accent_soft']}; color: {pal['text']}; }}"
             f"QCheckBox#appleCheck {{ color: {pal['text']}; font-size: 12px; spacing: 6px; }}"
             f"QPushButton#applePrimaryBtn {{ background: {pal['accent']}; color: #ffffff; border: none; "
             f"border-radius: 6px; padding: 0 14px; font-size: 12px; font-weight: 500; }}"
@@ -1738,7 +1894,7 @@ class SettingsWindow(QWidget):
 
     def refresh_sync_summary(self):
         chat = self.owner.current_chat()
-        self.curChatLabel.setText(f"当前会话：{chat or '尚未识别'}")
+        self.curChatLabel.set_chat(chat)
         has_chat = bool(chat)
         self.curSyncSwitch.setEnabled(has_chat)
         self.curReplySwitch.setEnabled(has_chat)
@@ -1746,26 +1902,14 @@ class SettingsWindow(QWidget):
         self._set_toggle_quiet(self.curReplySwitch, (not settings.is_chat_reply_muted(chat)) if has_chat else False)
 
         if settings.default_sync_on():
-            ms = settings.muted_sync_chats()
-            self.syncedListLabel.setText(
-                f"默认同步 · 已排除（{len(ms)}）：{'、'.join(ms)}" if ms else "默认同步：全部会话已开启"
-            )
+            self.syncListButton.set_chats("已关闭同步", settings.muted_sync_chats())
         else:
-            synced = settings.sync_chats()
-            self.syncedListLabel.setText(
-                f"已开启同步（{len(synced)}）：{'、'.join(synced)}" if synced else "已开启同步：暂无（默认关闭）"
-            )
-
+            self.syncListButton.set_chats("已开启同步", settings.sync_chats())
         if settings.default_companion_on():
-            muted = settings.muted_reply_chats()
-            self.mutedListLabel.setText(
-                f"默认伴聊 · 已关闭（{len(muted)}）：{'、'.join(muted)}" if muted else "默认伴聊：全部会话已开启"
-            )
+            self.replyListButton.set_chats("已关闭伴聊", settings.muted_reply_chats())
         else:
-            enabled = settings.enabled_reply_chats()
-            self.mutedListLabel.setText(
-                f"已开启伴聊（{len(enabled)}）：{'、'.join(enabled)}" if enabled else "已开启伴聊：暂无（默认关闭）"
-            )
+            self.replyListButton.set_chats("已开启伴聊", settings.enabled_reply_chats())
+        self._filter_chat_list()
 
     def refresh_sample_nudge(self, sample_count: int):
         total = max(sample_count, persona.stats()["samples"])

@@ -7,8 +7,15 @@
 from __future__ import annotations
 
 import ctypes
+import os
+import subprocess
+import sys
 from ctypes import wintypes
 from dataclasses import dataclass
+
+APP_ID = "Jev.ChatCompanion.Windows"
+APP_NAME = "Jev 伴聊"
+APP_ICON = os.path.join(os.path.dirname(__file__), "jev.ico")
 
 u32 = ctypes.windll.user32
 try:
@@ -56,6 +63,31 @@ if _dwmapi is not None:
         _dwmapi.DwmSetWindowAttribute.restype = ctypes.c_long
     except Exception:
         pass
+
+
+def set_taskbar_identity(hwnd: int, *, clear: bool = False) -> None:
+    """让任务栏用 Jev 的名称、图标和启动入口，窗口隐藏时释放这些属性。"""
+    try:
+        from pywintypes import com_error
+        from win32com.propsys import propsys, pscon
+    except ImportError:
+        return
+
+    command = [sys.executable]
+    if not getattr(sys, "frozen", False):
+        command.append(os.path.join(os.path.dirname(os.path.dirname(__file__)), "main.py"))
+    try:
+        store = propsys.SHGetPropertyStoreForWindow(hwnd)
+        # Shell 在设置 ID 时读取前三项。None 对应 VT_EMPTY，删除该属性。
+        for key, value in (
+            (pscon.PKEY_AppUserModel_RelaunchCommand, subprocess.list2cmdline(command)),
+            (pscon.PKEY_AppUserModel_RelaunchDisplayNameResource, APP_NAME),
+            (pscon.PKEY_AppUserModel_RelaunchIconResource, f"{APP_ICON},0"),
+            (pscon.PKEY_AppUserModel_ID, APP_ID),
+        ):
+            store.SetValue(key, propsys.PROPVARIANTType(None if clear else value))
+    except com_error:
+        return
 
 
 def set_native_dark_titlebar(hwnd: int, dark: bool) -> None:

@@ -14,7 +14,7 @@ from types import SimpleNamespace
 
 from PySide6.QtCore import QObject, QPoint, QPointF, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import (
-    QAction, QBrush, QColor, QFont, QIcon, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap,
+    QAction, QBrush, QColor, QFont, QIcon, QLinearGradient, QPainter, QPainterPath, QPen,
 )
 from PySide6.QtWidgets import (
     QApplication, QFileDialog, QFrame, QGridLayout, QHBoxLayout, QInputDialog, QLabel, QMenu,
@@ -116,29 +116,6 @@ def _bp_gradient(x0: float, y0: float, x1: float, y1: float) -> QLinearGradient:
     g.setColorAt(0.55, QColor(_INDIGO))
     g.setColorAt(1.0, QColor(_PURPLE))
     return g
-
-
-def _make_tray_icon() -> QIcon:
-    """绘制一枚高分辨率蓝紫渐变圆角图标供系统托盘与设置窗使用。"""
-    pm = QPixmap(64, 64)
-    pm.fill(Qt.transparent)
-    p = QPainter(pm)
-    p.setRenderHint(QPainter.Antialiasing)
-    p.setPen(Qt.NoPen)
-    p.setBrush(QBrush(_bp_gradient(0, 0, 64, 64)))
-    p.drawRoundedRect(QRectF(4, 4, 56, 56), 15, 15)
-    pen = QPen(QColor("#ffffff"), 3.6, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
-    p.setPen(pen)
-    p.setBrush(Qt.NoBrush)
-    p.drawRoundedRect(QRectF(17, 19, 30, 22), 7, 7)
-    p.drawLine(25, 41, 20, 47)
-    p.drawLine(20, 47, 30, 41)
-    p.setPen(Qt.NoPen)
-    p.setBrush(QColor("#ffffff"))
-    for dx in (-6, 0, 6):
-        p.drawEllipse(QPointF(32 + dx, 30), 2.1, 2.1)
-    p.end()
-    return QIcon(pm)
 
 
 def _label(text="", size=13, color=None, bold=False, parent=None):
@@ -1333,7 +1310,12 @@ class Overlay:
                  on_toggle_debug=None, on_language_changed=None, on_toggle_sync=None,
                  on_toggle_reply_mute=None, on_manual_refresh=None,
                  on_relationship_change=None):
+        # 在创建首个窗口前声明独立身份，避免任务栏把源码启动的 Jev 归入 Python / IDLE。
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(window_track.APP_ID)
         self.app = QApplication.instance() or QApplication([])
+        self.app.setApplicationName(window_track.APP_NAME)
+        self.app_icon = QIcon(window_track.APP_ICON)
+        self.app.setWindowIcon(self.app_icon)
         # 后台静默运行核心：关闭设置页或隐藏挂件绝不退出进程！
         self.app.setQuitOnLastWindowClosed(False)
         self._theme_pref = settings.theme()  # "light" | "dark" | "auto"
@@ -1374,13 +1356,11 @@ class Overlay:
         self._last_phys_rect: window_track.Rect | None = None
         self._host_visible = True
 
-        self.app_icon = _make_tray_icon()
         self.glow = _GlowFrame()
         self.rail = _DockedRail(self)
         self.win = self.rail
         self.lyrics = _LyricsBar(self)
         self.settings_win = SettingsWindow(self)
-        self.settings_win.setWindowIcon(self.app_icon)
         self.settings_win.apply_theme(self._theme, self._theme_pref)
         self.settings_win.load()
 

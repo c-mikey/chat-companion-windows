@@ -382,6 +382,9 @@ def _check_moments_excluded_from_chat_lists(ov):
         ov.set_chat("朋友圈读书群")
         assert ov.rail.chatBtn._text == "伴聊" and ov.rail.syncBtn.isEnabled()
         assert sw.curSyncSwitch.isEnabled() and sw.curReplySwitch.isEnabled()
+        ov.set_chat("")
+        assert not ov.current_chat() and not ov.cands and not ov.lyrics.isVisible()
+        assert not sw.curSyncSwitch.isEnabled() and not sw.curReplySwitch.isEnabled()
 
 
 def test_qt_ui_v2_smoke():

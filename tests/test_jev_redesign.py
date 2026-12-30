@@ -331,6 +331,59 @@ def _check_settings_lists(ov):
         assert sw.syncListButton.isVisible() and not view.isVisible()
 
 
+def _check_moments_excluded_from_chat_lists(ov):
+    """旧名单中的朋友圈不是对话，评论开关仍独立生效。"""
+    from PySide6.QtCore import Qt
+    from PySide6.QtTest import QTest
+
+    sw = ov.settings_win
+    keys = ("sync_chats", "muted_sync_chats", "enabled_reply_chats", "muted_reply_chats")
+    with tempfile.TemporaryDirectory() as tmp, patch.object(settings, "_CONFIG", os.path.join(tmp, "config.json")):
+        for expected in (["朋友圈读书群"], []):
+            for default_on in (False, True):
+                names = ["朋友圈", *expected]
+                legacy = {
+                    "default_sync_on": default_on,
+                    "default_companion_on": default_on,
+                    "muted_sync_chats" if default_on else "sync_chats": names,
+                    "muted_reply_chats" if default_on else "enabled_reply_chats": names,
+                }
+                Path(settings._CONFIG).write_text(json.dumps(legacy), encoding="utf-8")
+                ov.set_chat("朋友圈")
+                ov.open_settings(tab=0)
+                ov.app.processEvents()
+                assert settings.is_chat_reply_muted("朋友圈") is default_on
+                assert not settings.is_chat_synced("朋友圈")
+                assert ov.rail.chatBtn._text == "评论" and not ov.rail.syncBtn.isEnabled()
+                assert "朋友圈" not in sw.curChatLabel.text()
+                assert "朋友圈" not in sw.curChatLabel.toolTip()
+                assert not sw.curSyncSwitch.isEnabled() and not sw.curReplySwitch.isEnabled()
+                for button in (sw.syncListButton, sw.replyListButton):
+                    if not expected:
+                        assert button.count.text() == "暂无" and not button.isEnabled()
+                        continue
+                    assert f"{len(expected)} 个会话" in button.count.text()
+                    QTest.mouseClick(button, Qt.LeftButton)
+                    ov.app.processEvents()
+                    sw.listSearch.setText("朋友圈")
+                    assert sw.listCount.text() == "1 / 1"
+                    model = sw.chatList.model()
+                    assert [model.index(i, 0).data() for i in range(model.rowCount())] == expected
+                    QTest.mouseClick(sw.listBack, Qt.LeftButton)
+                sw.defaultCompanionSwitch.setChecked(not default_on)
+                assert settings.is_chat_reply_muted("朋友圈") is default_on
+
+        ov.set_capture(True)
+        for muted in (False, True):
+            ov.rail.chatBtn.click()
+            assert settings.is_chat_reply_muted("朋友圈") is muted
+            saved = json.loads(Path(settings._CONFIG).read_text(encoding="utf-8"))
+            assert all("朋友圈" not in saved[key] for key in keys)
+        ov.set_chat("朋友圈读书群")
+        assert ov.rail.chatBtn._text == "伴聊" and ov.rail.syncBtn.isEnabled()
+        assert sw.curSyncSwitch.isEnabled() and sw.curReplySwitch.isEnabled()
+
+
 def test_qt_ui_v2_smoke():
     """验证后台常驻、原生 Windows 设置页标题栏、导航点击切换、流线侧耳与待发保护。"""
     import ctypes
@@ -589,6 +642,7 @@ def test_qt_ui_v2_smoke():
                 ov._apply_chat_relationship("甲方张总", None)
                 assert settings.has_chat_relationship("甲方张总") is False
                 _check_settings_lists(ov)
+                _check_moments_excluded_from_chat_lists(ov)
             finally:
                 if ov.tray is not None:
                     ov.tray.hide()

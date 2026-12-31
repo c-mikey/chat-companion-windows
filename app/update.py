@@ -12,25 +12,45 @@ _REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 
 
 def parse_version(v: str) -> tuple[int, ...] | None:
-    """"1.2.3" → (1, 2, 3)。哪一段不是纯数字（比如 "0.0.0-dev" 的 "0-dev"）就判不出来，返回 None——
-    current 和 latest 标签统一走这条：不是正经版本号就别比了。"""
-    segs = v.split(".")
-    if not segs or any(not seg.isdigit() for seg in segs):
+    """Parse numeric versions only, including remote release tags."""
+    if not isinstance(v, str) or not re.fullmatch(r"[0-9]+(?:\.[0-9]+)*", v):
         return None
-    return tuple(int(s) for s in segs)
+    return tuple(int(s) for s in v.split("."))
+
+
+def parse_current_version(v: str) -> tuple[int, ...] | None:
+    """Compare source development versions by their valid release baseline."""
+    if isinstance(v, str) and v.endswith("-dev"):
+        base = v[:-4]
+        if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", base):
+            return None
+        parsed = parse_version(base)
+        return parsed if parsed and any(parsed) else None
+    return parse_version(v)
+
+
+def _comparable_version(v: tuple[int, ...]) -> tuple[int, ...]:
+    # Treat 1.2 and 1.2.0 as the same version.
+    end = len(v)
+    while end > 1 and v[end - 1] == 0:
+        end -= 1
+    return v[:end]
+
+
+def valid_repo(repo: str) -> bool:
+    return bool(_REPO_RE.fullmatch(repo)) and all(part not in (".", "..") for part in repo.split("/"))
 
 
 def _api_url(repo: str | None) -> str | None:
     target = _DEFAULT_REPO if repo is None else str(repo).strip()
-    if not target or not _REPO_RE.match(target):
+    if not valid_repo(target):
         return None
     return f"https://api.github.com/repos/{target}/releases/latest"
 
 
 def check_latest(current: str, timeout=6, repo: str | None = None) -> tuple[str, str] | None:
-    """current 不是纯数字版本（源码跑/开发版）→ 直接跳过，不发请求，源码用户不会被打扰。
-    latest 比 current 严格新才返回 (最新版本号, Release 页链接)；否则/任何异常都是 None。"""
-    cur = parse_version(current)
+    """Return a strictly newer release, or None if unavailable."""
+    cur = parse_current_version(current)
     api = _api_url(repo)
     if cur is None or api is None:
         return None
@@ -45,7 +65,7 @@ def check_latest(current: str, timeout=6, repo: str | None = None) -> tuple[str,
         tag = tag[1:] if tag.startswith("v") else tag
         url = str(data.get("html_url") or "")
         latest = parse_version(tag)
-        if latest is None or not url or latest <= cur:
+        if latest is None or not url or _comparable_version(latest) <= _comparable_version(cur):
             return None
         return tag, url
     except Exception:

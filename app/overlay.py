@@ -27,6 +27,7 @@ from qfluentwidgets import (
 )
 
 from app import collector, i18n, persona, settings, window_track
+from app.rail_shape import RAIL_HEIGHT, RAIL_WIDTH, rail_outline
 from app.settings_win import SettingsWindow
 from app.i18n import LANGUAGES, T, bind
 from app.version import VERSION
@@ -487,64 +488,19 @@ class _DockedRail(QWidget):
         self._sync_size()
 
     def _ear_paths(self, w: float, h: float) -> tuple[QPainterPath, QPainterPath]:
-        """苹果级 G2 平滑单段 S 曲线流线侧耳（返回封闭填充路径与仅画外弧的开放描边路径）。
-
-        关键细节：
-        - 描边起止点在本地 x=2.0（右贴）/ w-2.0（左贴），严格重合全局微信边框中心线；
-        - 内部填充向外多延 2px 至 x=0.0，温柔盖住微信原生 1px 灰色 DWM 边线，视觉上彻底长在一起；
-        - 单段三次贝塞尔 S 曲线在起止点均保持 0° 纯竖直切线，自然顺滑地从边框「流」出，无生硬折角。
-        """
-        stroke = QPainterPath()
         if self._side == "inner_right":
+            stroke = QPainterPath()
             stroke.addRoundedRect(QRectF(1.0, 1.0, w - 2.0, h - 2.0), 12.0, 12.0)
             return stroke, stroke
 
-        if self._collapsed:
-            run = 22.0
-            if self._side == "right":
-                x_in, x_out = 2.0, w - 1.5
-                stroke.moveTo(x_in, 0.5)
-                stroke.cubicTo(x_in, run * 0.68, x_out, run * 0.34, x_out, run)
-                stroke.lineTo(x_out, h - run)
-                stroke.cubicTo(x_out, h - run * 0.34, x_in, h - run * 0.68, x_in, h - 0.5)
-                fill = QPainterPath(stroke)
-                fill.lineTo(0.0, h - 0.5)
-                fill.lineTo(0.0, 0.5)
-                fill.closeSubpath()
-            else:
-                x_in, x_out = w - 2.0, 1.5
-                stroke.moveTo(x_in, 0.5)
-                stroke.cubicTo(x_in, run * 0.68, x_out, run * 0.34, x_out, run)
-                stroke.lineTo(x_out, h - run)
-                stroke.cubicTo(x_out, h - run * 0.34, x_in, h - run * 0.68, x_in, h - 0.5)
-                fill = QPainterPath(stroke)
-                fill.lineTo(w, h - 0.5)
-                fill.lineTo(w, 0.5)
-                fill.closeSubpath()
-            return fill, stroke
-
-        # 展开态：单段长弧 S 曲线（run=38px），切线 0° 垂直汇入微信边框，Apple 流体质感
-        run = 38.0
-        if self._side == "right":
-            x_in, x_out = 2.0, w - 1.5
-            stroke.moveTo(x_in, 0.5)
-            stroke.cubicTo(x_in, run * 0.66, x_out, run * 0.30, x_out, run)
-            stroke.lineTo(x_out, h - run)
-            stroke.cubicTo(x_out, h - run * 0.30, x_in, h - run * 0.66, x_in, h - 0.5)
-            fill = QPainterPath(stroke)
-            fill.lineTo(0.0, h - 0.5)
-            fill.lineTo(0.0, 0.5)
-            fill.closeSubpath()
-        else:
-            x_in, x_out = w - 2.0, 1.5
-            stroke.moveTo(x_in, 0.5)
-            stroke.cubicTo(x_in, run * 0.66, x_out, run * 0.30, x_out, run)
-            stroke.lineTo(x_out, h - run)
-            stroke.cubicTo(x_out, h - run * 0.30, x_in, h - run * 0.66, x_in, h - 0.5)
-            fill = QPainterPath(stroke)
-            fill.lineTo(w, h - 0.5)
-            fill.lineTo(w, 0.5)
-            fill.closeSubpath()
+        left = self._side == "left"
+        stroke = rail_outline(w, h, left=left, collapsed=self._collapsed)
+        # 填充多覆盖宿主边线 2px，描边只画挂耳外侧。
+        edge = w if left else 0.0
+        fill = QPainterPath(stroke)
+        fill.lineTo(edge, h - 0.5)
+        fill.lineTo(edge, 0.5)
+        fill.closeSubpath()
         return fill, stroke
 
     def set_gradient_span(self, span: tuple[float, float, float, float] | None):
@@ -612,9 +568,9 @@ class _DockedRail(QWidget):
                 self.vbox.setContentsMargins(5, 10, 5, 10)
             else:
                 self.vbox.setContentsMargins(6, 30, 4, 30)
-            base_h = 204 if self._side == "inner_right" else 246
+            base_h = 204 if self._side == "inner_right" else RAIL_HEIGHT
             h = base_h + (20 if self.recallBtn.isVisible() else 0)
-            self.setFixedSize(44, h)
+            self.setFixedSize(RAIL_WIDTH, h)
         self.update()
 
     def set_collapsed(self, collapsed: bool):
@@ -1791,7 +1747,7 @@ class Overlay:
                 settings.save(relationship_text=rel_value)
             eff = settings.relationship()
         self._refresh_rail_buttons()
-        if self.settings_win.isVisible():
+        if self.settings_win.isVisible() and not self.settings_win.has_pending_edits():
             self.settings_win.load()
         if self.on_relationship_change:
             self.on_relationship_change(chat, eff)
@@ -1966,7 +1922,8 @@ class Overlay:
         self.lyrics.set_pending_refresh(pending)
 
     def open_settings(self, tab: int | None = None):
-        self.settings_win.load()
+        if not self.settings_win.isVisible() or not self.settings_win.has_pending_edits():
+            self.settings_win.load()
         if tab is not None:
             self.settings_win._select_tab(tab)
         self.settings_win.show()
@@ -2098,9 +2055,6 @@ class Overlay:
 
     def set_targets(self, chat: str, senders: list[str], current: str | None):
         self.targets[chat] = (list(senders), current)
-
-    def at_prefix_enabled(self) -> bool:
-        return self.settings_win.atCheck.isChecked()
 
     def show_cached(self, result):
         if result and self._should_show_lyrics():

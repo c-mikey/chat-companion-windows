@@ -49,6 +49,7 @@ class ReplySchedulingTests(unittest.TestCase):
                            state={**main.state, "debounce": {}}, chats={},
                            inbox=queue.SimpleQueue(), results=queue.SimpleQueue()),
             patch.object(main.settings, "is_chat_reply_muted", return_value=False),
+            patch.object(main.settings, "remember_chat_defaults"),
             patch.object(main.settings, "conversation_name", side_effect=lambda s: s),
             patch.object(main.settings, "connection_mode", return_value="cli"),
             patch.object(main.settings, "cli_agent", return_value="codex"),
@@ -86,6 +87,21 @@ class ReplySchedulingTests(unittest.TestCase):
         self.finish(0)
         self.finish(1)
         self.assertEqual([c.args[0]["candidates"][0] for c in self.ov.show.call_args_list], ["0", "1", "1"])
+
+    def test_first_recognition_registers_chat_before_collecting(self):
+        self.line("先收到的消息")
+        main.settings.remember_chat_defaults.assert_called_once_with("项目")
+        main.inbox.put(("chat", "另一个项目"))
+        main.pump()
+        main.settings.remember_chat_defaults.assert_called_with("另一个项目")
+
+    def test_fill_prefix_uses_persisted_preference(self):
+        main.state.update(hwnd=123, area=(0, 0, 100, 200))
+        main.chat_of("项目")["senders"] = ["小林"]
+        with patch.object(main, "fill") as fill, patch.object(main.settings, "at_prefix", side_effect=[False, True]):
+            main.fill_reply("好呀")
+            main.fill_reply("好呀")
+        self.assertEqual([call.args[-1] for call in fill.call_args_list], ["好呀", "@小林 好呀"])
 
     def test_latency_includes_capture_and_queue_and_freezes_at_first_preview(self):
         msg = ("lines", "项目", [("her", None, "到了吗")], (0, 0, 800, 600), (10.0, 11.5))

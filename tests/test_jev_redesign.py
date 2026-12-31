@@ -166,14 +166,15 @@ def test_realtime_persona_learning():
 def test_cli_agents_and_group_bystander():
     """验证主流大厂 CLI Agent 自动检测、零 API Key 走 CLI 链路以及群聊旁观搭话视角。"""
     all_st = cli_agents.detect_all()
-    assert len(all_st) == 6
+    assert len(all_st) == 7
     ids = {s["id"] for s in all_st}
-    assert {"claude", "codex", "gemini", "qwen", "opencode", "kimi"} == ids
+    assert {"claude", "codex", "gemini", "antigravity", "qwen", "opencode", "kimi"} == ids
 
     # 模拟零 API Key 下通过 CLI Agent 完成群聊起草，确认群聊旁观视角提示词生效且不依赖 JEV_API_KEY
     captured = {}
 
-    def fake_cli_chat(agent_id, system, turns, model=None, timeout=25, thinking=False):
+    def fake_cli_chat(agent_id, system, turns, model=None, timeout=25, thinking=False, codex_speed=None):
+        assert codex_speed == "fast"
         captured["agent_id"] = agent_id
         captured["system"] = system
         captured["prompt"] = turns[0]
@@ -186,7 +187,7 @@ def test_cli_agents_and_group_bystander():
         ("her", "@某群友 不到3000的粉丝都有推广，那肯定还不错", "群友A"),
     ]
     with patch.object(cli_agents, "chat", side_effect=fake_cli_chat):
-        res = engine.analyze(group_msgs, "群友", cli_agent="codex", use_jev=False, thinking=True)
+        res = engine.analyze(group_msgs, "群友", cli_agent="codex", use_jev=False, thinking=True, codex_speed="fast")
     assert captured["agent_id"] == "codex"
     assert captured["thinking"] is True
     assert "旁观群友" in captured["prompt"]
@@ -314,7 +315,11 @@ def _check_settings_lists(ov):
         assert sw.listEmpty.isVisible() and "499 个会话" in sw.syncListButton.count.text()
         QTest.keyClick(sw.listSearch, Qt.Key_Escape)
         assert sw.replyListButton.isVisible()
-        assert sw.pageTitle.isVisible() and sw.saveButton.isVisible()
+        assert sw.pageTitle.isVisible() and not sw.saveButton.isVisible()
+        sw.dirEdit.setText("D:/sample")
+        assert sw.saveButton.isVisible() and sw.revertButton.isVisible()
+        sw.revertButton.click()
+        assert not sw.saveButton.isVisible()
         QTest.mouseClick(sw.replyListButton, Qt.LeftButton)
         assert not sw.listSearch.text() and view.model().index(0, 0).data() == "读书会"
         ov.app.processEvents()
@@ -324,8 +329,10 @@ def _check_settings_lists(ov):
         sw.defaultSyncSwitch.setChecked(True)
         assert sw.syncListButton.text() == "已关闭同步" and sw.replyListButton.text() == "已关闭伴聊"
         QTest.mouseClick(sw.replyListButton, Qt.LeftButton)
-        assert view.model().index(0, 0).data() == "活动群"
-        assert sw.listTitle.text() == "已关闭伴聊" and sw.listCount.text() == "1"
+        # 切换默认值时，已有会话的状态不变，名单也要包含此前继承关闭的会话。
+        closed = (set(names) | {long_name, "静音群", "活动群"}) - {"读书会"}
+        assert {view.model().index(i, 0).data() for i in range(view.model().rowCount())} == closed
+        assert sw.listTitle.text() == "已关闭伴聊" and sw.listCount.text() == str(len(closed))
         QTest.mouseClick(sw._nav_items[3], Qt.LeftButton)
         QTest.mouseClick(sw._nav_items[0], Qt.LeftButton)
         assert sw.syncListButton.isVisible() and not view.isVisible()
@@ -442,7 +449,7 @@ def _check_manual_correction(ov):
 def test_qt_ui_v2_smoke():
     """验证后台常驻、原生 Windows 设置页标题栏、导航点击切换、流线侧耳与待发保护。"""
     import ctypes
-    from PySide6.QtCore import Qt
+    from PySide6.QtCore import QRectF, Qt
     from PySide6.QtTest import QTest
     from PySide6.QtWidgets import QComboBox, QLineEdit, QSpinBox
     from win32com.propsys import propsys, pscon
@@ -469,6 +476,7 @@ def test_qt_ui_v2_smoke():
                 assert not (flags & Qt.FramelessWindowHint)
                 assert bool(flags & Qt.WindowTitleHint)
                 assert bool(flags & Qt.WindowMinimizeButtonHint)
+                assert bool(flags & Qt.WindowMaximizeButtonHint)
                 assert bool(flags & Qt.WindowCloseButtonHint)
                 assert not sw.testAttribute(Qt.WA_TranslucentBackground)
                 assert not hasattr(sw, "traffic")
@@ -489,6 +497,7 @@ def test_qt_ui_v2_smoke():
                 assert sw.stack.currentIndex() == 2
                 assert sw.width() >= 800
                 assert sw.stack.count() == 4
+                assert "0.0.0-dev" not in sw.verLabel.text()
                 store = propsys.SHGetPropertyStoreForWindow(int(sw.winId()))
                 assert store.GetValue(pscon.PKEY_AppUserModel_RelaunchDisplayNameResource).GetValue() == "Jev 伴聊"
                 assert store.GetValue(pscon.PKEY_AppUserModel_RelaunchIconResource).GetValue() == str(ROOT / "app" / "jev.ico") + ",0"
@@ -522,7 +531,11 @@ def test_qt_ui_v2_smoke():
                 assert sw.focusWidget() is sw.dirEdit
                 QTest.mouseClick(sw._nav_items[3], Qt.LeftButton)
                 assert sw.focusWidget() is not sw.repoEdit
-                QTest.keyClick(sw.focusWidget(), Qt.Key_Tab)
+                # 外观选择和开关都支持键盘，Tab 能按顺序经过它们到达仓库输入框。
+                for _ in range(12):
+                    QTest.keyClick(sw.focusWidget(), Qt.Key_Tab)
+                    if sw.focusWidget() is sw.repoEdit:
+                        break
                 assert sw.focusWidget() is sw.repoEdit
                 QTest.keyClick(sw.repoEdit, Qt.Key_End)
                 QTest.keyClicks(sw.repoEdit, "-test")
@@ -536,7 +549,7 @@ def test_qt_ui_v2_smoke():
                 QTest.mouseClick(sw.repoEdit, Qt.LeftButton)
                 assert sw.focusWidget() is sw.repoEdit
 
-                # 3b. 验证「模型与 Agent」二选一手风琴切换 + 深度思考在大框内两卡之外 + 独立 Jev 开关
+                # 3b. 验证分段切换、共享的深度思考和独立 Jev 开关
                 QTest.mouseClick(sw._nav_items[2], Qt.LeftButton)
                 ov.app.processEvents()
                 assert sw.sharedThinkCard.parent() is sw.engineOuterGroup
@@ -544,7 +557,7 @@ def test_qt_ui_v2_smoke():
                 sw._switch_conn_mode("cli", user_action=False)
                 assert sw.cliAccBody.isVisible() and not sw.apiAccBody.isVisible()
                 assert sw.sharedThinkCard.isVisible()
-                assert sw.cliBadgeLbl.text() in ("检测中", "未安装", "待登录", "● 已登录")
+                assert sw.cliBadgeLbl.text() in ("检测中", "未安装", "待登录", "● 已登录", "● 检测到凭据")
                 assert sw.apiBadgeLbl.text() == "未启用"
                 sw._switch_conn_mode("api", user_action=False)
                 assert sw.apiAccBody.isVisible() and not sw.cliAccBody.isVisible()
@@ -569,13 +582,22 @@ def test_qt_ui_v2_smoke():
                 assert ov.rail.syncBtn._text == "同步" and ov.rail.syncBtn._muted is True
                 ov.set_capture(True)
 
-                # 3d. 验证关闭线框时连挂耳与建议条的蓝紫框同步关闭
-                settings.save(glow_border_on=False)
-                ov._refresh_glow_visibility()
-                assert ov.rail._glow_enabled is False and ov.lyrics._glow_enabled is False
-                settings.save(glow_border_on=True)
-                ov._refresh_glow_visibility()
-                assert ov.rail._glow_enabled is True and ov.lyrics._glow_enabled is True
+                # 主题缩略图按实物等比缩放，上下弧线控制点与窗边的相对距离应一致。
+                mini = QRectF(14, 12, 120, 54)
+                _, rail = ov.rail._ear_paths(44, 246)
+                for card in (sw.lightCard, sw.darkCard, sw.autoCard):
+                    outline = card._window_outline(mini)
+                    scale = (outline.boundingRect().right() - mini.right()) / rail.boundingRect().width()
+                    assert 0 < scale < 1
+                    for j in range(rail.elementCount()):
+                        orig, thumb = rail.elementAt(j), outline.elementAt(j)
+                        assert orig.type == thumb.type
+                        assert abs(thumb.x - mini.right() - (orig.x - rail.elementAt(0).x) * scale) < 1e-6
+                        assert abs(thumb.y - outline.elementAt(0).y - (orig.y - rail.elementAt(0).y) * scale) < 1e-6
+                for on in (False, True):
+                    sw.glowSwitch.setChecked(on)
+                    assert ov.rail._glow_enabled is on and ov.lyrics._glow_enabled is on
+                    assert all(c._glow is on for c in (sw.lightCard, sw.darkCard, sw.autoCard))
 
                 sw.close()
                 assert not sw.isVisible()
@@ -827,7 +849,8 @@ def test_moments_detection_and_comment_pipeline():
     # 2. 验证 analyze_moment（支持看图透传与回复特定好友，以及纯文本无图模式）
     seen = {}
 
-    def fake_cli(agent_id, system, turns, model=None, timeout=25, thinking=False, image_bytes=None):
+    def fake_cli(agent_id, system, turns, model=None, timeout=25, thinking=False, image_bytes=None, codex_speed=None):
+        assert codex_speed == "standard"
         seen["agent_id"] = agent_id
         seen["system"] = system
         seen["prompt"] = turns[0]
@@ -840,6 +863,7 @@ def test_moments_detection_and_comment_pipeline():
             image_bytes=jpg,
             reply_to="周明远",
             cli_agent="codex",
+            codex_speed="standard",
         )
     assert seen["has_img"] is True and "周明远" in seen["prompt"]
     assert res["scene"] == "moments" and res["used_vision"] is True and len(res["candidates"]) == 3

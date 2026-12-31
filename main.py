@@ -79,7 +79,7 @@ def fill_reply(text):
         return
     if state["area"] is None:
         raise RuntimeError(T("输入区域尚不可用，请确认聊天窗口可见（不要最小化）"))
-    if settings.reply_target() and ov.at_prefix_enabled():
+    if settings.reply_target() and settings.at_prefix():
         target = target_of(cur_chat)
         if target:
             text = f"@{target} " + text
@@ -273,6 +273,7 @@ def analyze_bg(msgs, title, revision, job_id, reply_to, cancel):
             jev_provider=settings.jev_provider(), jev_model=settings.jev_model() or None,
             extra_samples=persona.get_learned_samples(12), persona_note=persona.build_prompt_block(),
             on_partial=_on_partial, cancelled=cancel.is_set, cli_agent=cli_id,
+            codex_speed=settings.codex_speed() if cli_id == "codex" else "standard",
             use_jev=settings.use_jev() and settings.has_jev_key(),
         )
         _post(results, ("ok", res, title, revision, job_id))
@@ -283,6 +284,7 @@ def analyze_bg(msgs, title, revision, job_id, reply_to, cancel):
 def analyze_moment_bg(moment_info, revision, job_id):
     use_cli = settings.connection_mode() == "cli"
     cli_id = settings.cli_agent() if use_cli else None
+    # Antigravity 的流式输入仅接受文本，保留用户在其他模型上的看图偏好。
     img = moment_info.get("jpeg") if settings.moments_vision() else None
     try:
         res = analyze_moment(
@@ -298,6 +300,7 @@ def analyze_moment_bg(moment_info, revision, job_id):
             extra_samples=persona.get_learned_samples(12),
             persona_note=persona.build_prompt_block(),
             cli_agent=cli_id,
+            codex_speed=settings.codex_speed() if cli_id == "codex" else "standard",
         )
         _post(results, ("ok", res, "朋友圈", revision, job_id))
     except Exception as e:
@@ -419,6 +422,7 @@ def drain():
         if kind == "chat":
             # 已排队的帧可能比用户刚保存的更正更早。
             title = settings.resolve_title(msg[1])
+            settings.remember_chat_defaults(title)
             state["chat"] = title
             ov.set_chat(title)
             ov.set_sample_count(style_sample_count(list(chat_of(title)["history"])) if title else 0)
@@ -501,6 +505,8 @@ def drain():
         title = settings.conversation_name(title)
         if not title:
             continue
+        if title != state["chat"]:
+            settings.remember_chat_defaults(title)
         state["area"] = area
         ov.set_host_area(area)
         chat = chat_of(title)
@@ -656,6 +662,7 @@ def pump():
 if __name__ == "__main__":
     multiprocessing.freeze_support()
     single_instance.acquire_single_instance(replace_existing=True)
+    settings.initialize_codex_speed()
     ctypes.windll.user32.SetProcessDPIAware()
     q = multiprocessing.Queue()
     capture_on = multiprocessing.Event()
@@ -686,7 +693,7 @@ if __name__ == "__main__":
     if not ready_cli and not settings.has_llm_key():
         ov.set_status("请先在设置中配置模型或连接 CLI Agent", "warning")
         ov.after(0, lambda: ov.open_settings(tab=2))
-    if settings.check_update() and update.parse_version(VERSION):
+    if settings.check_update() and update.parse_current_version(VERSION):
         threading.Thread(target=check_update_bg, daemon=True).start()
     ov.after(50, tick)
     try:

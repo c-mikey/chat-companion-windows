@@ -7,21 +7,32 @@ key 的持久化走 Windows 用户环境变量（注册表 HKCU\\Environment，�
 只靠 os.environ 会「保存了下次打开还是没有」。"""
 from __future__ import annotations
 
+import base64
 import ctypes
 import json
 import os
 import sys  # 只为下面这一处：打包后 __file__ 指向临时解包目录，config.json 得放在 exe 旁边才存得住
 import tempfile
 import unicodedata
-from threading import Lock
+from dataclasses import dataclass
+from functools import lru_cache, wraps
+from hashlib import sha256
+from threading import RLock
 
 from app.chat_titles import saved_title
 from core.providers import CUSTOM, DRAFT_PROVIDERS, JEV_ENV, JEV_PROVIDERS, LEGACY, LLM_ENV
 
+try:
+    import win32crypt
+    from pywintypes import error as _DPAPIError
+except ImportError:
+    win32crypt = None
+    _DPAPIError = OSError
+
 _ROOT = (os.path.dirname(sys.executable) if getattr(sys, "frozen", False)
          else os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 _CONFIG = os.path.join(_ROOT, "config.json")
-_CONFIG_IO_LOCK = Lock()
+_CONFIG_IO_LOCK = RLock()
 MOMENTS_TITLE = "朋友圈"
 _DEFAULT_RELATIONSHIP = "friends"
 _DEFAULT_CONTEXT = 15  # 群聊语境需要略宽的上下文窗口（3~30）
@@ -48,12 +59,35 @@ _DEFAULT_DRAFT = "deepseek"
 _DEFAULT_THEME = "light"
 _DEFAULT_UPDATE_REPO = "c-mikey/chat-companion-windows"
 _DEFAULT_COLLECTED_DIR = os.path.join(os.path.expanduser("~"), "JevChat-collected")
-_CHAT_ROSTER_PAIRS = (("sync_chats", "muted_sync_chats"), ("enabled_reply_chats", "muted_reply_chats"))
+_CHAT_DEFAULT_SNAPSHOTS = "chat_default_snapshots"
+_DPAPI_NO_UI = 0x01
 
 
-def _load_config() -> dict:
+@dataclass(frozen=True)
+class _ChatFeature:
+    snapshot: str
+    default: str
+    enabled: str
+    disabled: str
+
+
+_SYNC = _ChatFeature("sync", "default_sync_on", "sync_chats", "muted_sync_chats")
+_REPLY = _ChatFeature("reply", "default_companion_on", "enabled_reply_chats", "muted_reply_chats")
+_CHAT_FEATURES = (_SYNC, _REPLY)
+_CHAT_ROSTER_PAIRS = tuple((feature.enabled, feature.disabled) for feature in _CHAT_FEATURES)
+
+
+def _config_transaction(action):
+    @wraps(action)
+    def run(*args, **kwargs):
+        with _CONFIG_IO_LOCK:
+            return action(*args, **kwargs)
+    return run
+
+
+def _load_config(path: str | None = None) -> dict:
     try:
-        with _CONFIG_IO_LOCK, open(_CONFIG, encoding="utf-8") as f:
+        with _CONFIG_IO_LOCK, open(_CONFIG if path is None else path, encoding="utf-8") as f:
             data = json.load(f)
     except FileNotFoundError:
         return {}
@@ -74,18 +108,32 @@ def _write_config(data: dict) -> None:
             json.dump(data, f, ensure_ascii=False, indent=2)
         with _CONFIG_IO_LOCK:
             os.replace(tmp, _CONFIG)
+            _config_snapshot.cache_clear()
         tmp = None
     finally:
         if tmp is not None:
             os.unlink(tmp)
 
 
+@lru_cache(maxsize=1)
+def _config_snapshot(path: str, version: tuple[int, ...]) -> dict:
+    """读取当前文件版本。调用者只读取返回值。"""
+    return _load_config(path)
+
+
+def _read_config() -> dict:
+    try:
+        with _CONFIG_IO_LOCK:
+            stat = os.stat(_CONFIG)
+            version = (stat.st_dev, stat.st_ino, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size)
+            return _config_snapshot(_CONFIG, version)
+    except (OSError, ValueError):
+        return {}
+
+
 def _read(name: str, default=None):
     """读 config.json 里的一个字段；每次都重新读文件，改设置不用重启进程。"""
-    try:
-        value = _load_config().get(name)
-    except (OSError, ValueError):
-        return default
+    value = _read_config().get(name)
     return default if value is None else value
 
 
@@ -117,12 +165,151 @@ def conversation_name(title: str | None) -> str:
     return "" if name == MOMENTS_TITLE else name
 
 
-def _chat_names(raw) -> list[str]:
+def _chat_names(raw, aliases: dict[str, str] | None = None) -> list[str]:
     if not isinstance(raw, list):
         return []
-    aliases = chat_aliases()
+    if aliases is None:
+        aliases = chat_aliases()
     names = (resolve_title(item, aliases) for item in raw)
     return list(dict.fromkeys(name for name in names if name and name != MOMENTS_TITLE))
+
+
+def _title_key(title: str) -> str:
+    return sha256(title.encode("utf-8", errors="surrogatepass")).hexdigest()
+
+
+def _snapshots(data: dict) -> dict:
+    raw = data.get(_CHAT_DEFAULT_SNAPSHOTS)
+    return raw if isinstance(raw, dict) else {}
+
+
+def _snapshot_flags(record) -> dict[str, bool]:
+    if not isinstance(record, dict):
+        return {}
+    return {feature.snapshot: record[feature.snapshot] for feature in _CHAT_FEATURES
+            if isinstance(record.get(feature.snapshot), bool)}
+
+
+def _protect_title(title: str) -> str:
+    if win32crypt is not None:
+        try:
+            payload = win32crypt.CryptProtectData(
+                title.encode("utf-8", errors="surrogatepass"), "JEV", None, None, None, _DPAPI_NO_UI
+            )
+            return base64.b64encode(payload).decode("ascii")
+        except _DPAPIError:
+            pass
+    return ""
+
+
+@lru_cache(maxsize=4096)
+def _unprotect_title(protected: str) -> str:
+    if win32crypt is not None:
+        try:
+            _, payload = win32crypt.CryptUnprotectData(
+                base64.b64decode(protected, validate=True), None, None, None, _DPAPI_NO_UI
+            )
+            return payload.decode("utf-8", errors="surrogatepass")
+        except (_DPAPIError, ValueError):
+            pass
+    return ""
+
+
+def _store_snapshot(data: dict, title: str, flags: dict[str, bool], *, name_saved: bool = False) -> None:
+    snapshots = _snapshots(data)
+    key = _title_key(title)
+    previous = snapshots.get(key)
+    previous = previous if isinstance(previous, dict) else {}
+    protected = previous.get("protected_title")
+    if _snapshot_flags(previous) == flags and (name_saved or protected or previous.get("title")):
+        return
+    record = dict(flags)
+    if not protected and not name_saved:
+        protected = _protect_title(title)
+    if protected:
+        record["protected_title"] = protected
+    elif not name_saved and any(flags.values()):
+        record["title"] = title
+    snapshots[key] = record
+    data[_CHAT_DEFAULT_SNAPSHOTS] = snapshots
+
+
+def _seed_chat_snapshot(data: dict, title: str, *, name_saved: bool = False) -> bool:
+    previous = _snapshot_flags(_snapshots(data).get(_title_key(title)))
+    flags = {feature.snapshot: bool(data.get(feature.default)) for feature in _CHAT_FEATURES}
+    flags.update(previous)
+    if previous == flags:
+        return False
+    _store_snapshot(data, title, flags, name_saved=name_saved)
+    return True
+
+
+@_config_transaction
+def remember_chat_defaults(title: str | None) -> None:
+    """为已确认识别的普通会话记住首次继承的设置，重复识别不写盘。"""
+    name = saved_title(title)
+    if not name or name == MOMENTS_TITLE:
+        return
+    cached = _read_config()
+    resolved = _chat_aliases(cached.get("chat_aliases")).get(name, name)
+    if len(_snapshot_flags(_snapshots(cached).get(_title_key(resolved)))) == len(_CHAT_FEATURES):
+        return
+    try:
+        data = _load_config()
+        name = _chat_aliases(data.get("chat_aliases")).get(name, name)
+        if _seed_chat_snapshot(data, name):
+            _write_config(data)
+    except (OSError, ValueError):
+        return
+
+
+def _chat_override(title: str, enabled: set[str], disabled: set[str], default: bool) -> bool | None:
+    if title in enabled and title in disabled:
+        return not default  # 兼容旧配置的冲突名单，保存新默认前会固定旧结果。
+    if title in enabled:
+        return True
+    if title in disabled:
+        return False
+    return None
+
+
+def _chat_on(title: str, data: dict, feature: _ChatFeature, aliases: dict[str, str]) -> bool:
+    default = bool(data.get(feature.default))
+    enabled = set(_chat_names(data.get(feature.enabled), aliases))
+    disabled = set(_chat_names(data.get(feature.disabled), aliases))
+    override = _chat_override(title, enabled, disabled, default)
+    if override is not None:
+        return override
+    snapshot = _snapshot_flags(_snapshots(data).get(_title_key(title)))
+    return snapshot.get(feature.snapshot, default)
+
+
+def _chat_preference_names(feature: _ChatFeature, on: bool) -> list[str]:
+    data = _read_config()
+    aliases = _chat_aliases(data.get("chat_aliases"))
+    default = bool(data.get(feature.default))
+    enabled = _chat_names(data.get(feature.enabled), aliases)
+    disabled = _chat_names(data.get(feature.disabled), aliases)
+    enabled_set, disabled_set = set(enabled), set(disabled)
+    selected = enabled if on else disabled
+    visible = [title for title in selected if _chat_override(title, enabled_set, disabled_set, default) == on]
+    snapshots = _snapshots(data)
+    if not snapshots:
+        return visible
+    explicit_keys = {_title_key(title) for title in enabled_set | disabled_set}
+    known_names = {_title_key(title): title for title in _registered_names(data, aliases)}
+    for key, record in snapshots.items():
+        if key in explicit_keys or _snapshot_flags(record).get(feature.snapshot) is not on:
+            continue
+        protected = record.get("protected_title")
+        title = known_names.get(key) or record.get("title")
+        if not title and isinstance(protected, str):
+            title = _unprotect_title(protected)
+        if isinstance(title, str) and _title_key(title) == key:
+            title = resolve_title(title, aliases)
+            if title and title != MOMENTS_TITLE and title not in enabled_set and title not in disabled_set:
+                visible.append(title)
+    return list(dict.fromkeys(visible))
 
 
 def relationship() -> str:
@@ -145,6 +332,39 @@ def _relationships(raw, aliases: dict[str, str] | None = None) -> dict[str, str]
         if ks and vs and (ks not in out or ks == k):
             out[ks] = vs
     return out
+
+
+def _registered_names(data: dict, aliases: dict[str, str]) -> list[str]:
+    names = [name for pair in _CHAT_ROSTER_PAIRS for key in pair for name in _chat_names(data.get(key), aliases)]
+    names.extend(aliases.values())
+    names.extend(_relationships(data.get("chat_relationships"), aliases))
+    return list(dict.fromkeys(name for name in names if name != MOMENTS_TITLE))
+
+
+def _preserve_disabled_history(data: dict, aliases: dict[str, str], features: list[_ChatFeature]) -> None:
+    """只凭文件名可保留关闭状态，不能据此持久开启功能。"""
+    from app.collector import sanitize_filename
+
+    directory = str(data.get("collected_dir") or "").strip() or _DEFAULT_COLLECTED_DIR
+    try:
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                stem, ext = os.path.splitext(entry.name)
+                suffix = stem.rpartition(" (")[2]
+                if (ext.lower() != ".jsonl" or not entry.is_file(follow_symlinks=False)
+                        or len(stem) >= 120 or "_" in stem or stem == "unnamed"
+                        or (suffix.endswith(")") and suffix[:-1].isdigit())
+                        or saved_title(stem) != stem or sanitize_filename(stem) != stem):
+                    continue
+                title = resolve_title(stem, aliases)
+                if not title or title == MOMENTS_TITLE:
+                    continue
+                flags = _snapshot_flags(_snapshots(data).get(_title_key(title)))
+                missing = {feature.snapshot: False for feature in features if feature.snapshot not in flags}
+                if missing:
+                    _store_snapshot(data, title, {**flags, **missing})
+    except OSError:
+        return
 
 
 class ChatNameConflict(ValueError):
@@ -179,6 +399,7 @@ def _rename_roster(raw: list, names: list[str], old: str, new: str, keep: str) -
     return result
 
 
+@_config_transaction
 def correct_chat_name(old: str, new: str, *, merge: bool = False) -> str:
     """修正本机正式会话名，并在一次保存中迁移该会话的设置。"""
     old, new = _checked_chat_name(old), _checked_chat_name(new, strict=True)
@@ -201,8 +422,12 @@ def correct_chat_name(old: str, new: str, *, merge: bool = False) -> str:
     raw_relationships = data.get("chat_relationships")
     relationship_names = ({key: resolve_title(key, aliases) for key in raw_relationships}
                           if isinstance(raw_relationships, dict) else {})
+    snapshots = _snapshots(data)
+    old_key, new_key = _title_key(old), _title_key(new)
+    old_flags = _snapshot_flags(snapshots.get(old_key))
+    new_flags = _snapshot_flags(snapshots.get(new_key))
     target_exists = (new in aliases.values() or any(new in roster for roster in names.values())
-                     or new in relationship_names.values())
+                     or new in relationship_names.values() or bool(new_flags))
     if target_exists and merge is not True:
         raise ChatNameConflict(f"会话“{new}”已存在，请确认合并。")
 
@@ -230,6 +455,9 @@ def correct_chat_name(old: str, new: str, *, merge: bool = False) -> str:
     if _chat_aliases(stored) != expected:
         raise ValueError("本机旧名设置有冲突，无法更正。")
     data["chat_aliases"] = stored
+    if old_flags:
+        snapshots.pop(old_key, None)
+        _store_snapshot(data, new, {**old_flags, **new_flags}, name_saved=True)
     _write_config(data)
     return new
 
@@ -249,6 +477,7 @@ def relationship_for(chat_name: str | None) -> str:
     return relationship()
 
 
+@_config_transaction
 def set_chat_relationship(chat_name: str, rel: str | None) -> dict[str, str]:
     """按会话记住或清除专属关系，立即落盘至 config.json。"""
     title = resolve_title(chat_name)
@@ -337,13 +566,42 @@ def connection_mode() -> str:
 
 
 def cli_agent() -> str:
-    """当前选中的 CLI Agent id（如 'codex' / 'claude' / 'gemini' / 'qwen' / 'opencode' / 'kimi'）。"""
+    """当前选中的 CLI Agent id，Gemini 和 Antigravity 独立配置。"""
     return str(_read("cli_agent") or "").strip().lower()
 
 
-def cli_model() -> str:
+def cli_model(agent_id: str | None = None) -> str:
     """CLI Agent 可选自定义模型覆盖，留空使用该 CLI 默认模型。"""
-    return str(_read("cli_model") or "").strip()
+    if not agent_id or agent_id == cli_agent():
+        return str(_read("cli_model") or "").strip()
+    models = _read("cli_models")
+    return str(models.get(agent_id) or "").strip() if isinstance(models, dict) else ""
+
+
+def codex_speed() -> str:
+    return "fast" if _read("codex_speed") == "fast" else "standard"
+
+
+def _seed_codex_speed(data: dict) -> bool:
+    """首次连接和旧「跟随」配置只取一次当前档位，之后独立保存。"""
+    if (data.get("connection_mode") != "cli" or data.get("cli_agent") != "codex"
+            or data.get("codex_speed") in ("standard", "fast")):
+        return False
+    from core.cli_agents import codex_config_speed
+    data["codex_speed"] = codex_config_speed() or "standard"
+    return True
+
+
+@_config_transaction
+def initialize_codex_speed() -> None:
+    """在启动采集线程前升级已连接 Codex 的旧配置，不影响其他 CLI。"""
+    try:
+        data = _load_config()
+        if _seed_codex_speed(data):
+            _write_config(data)
+    except (OSError, ValueError):
+        # 设置损坏或不可写时保留原文件，仍允许打开设置窗口。
+        return
 
 
 def use_jev() -> bool:
@@ -362,29 +620,28 @@ def default_sync_on() -> bool:
 
 
 def sync_chats() -> list[str]:
-    """按需开启了本地同步（JSONL）的会话白名单。"""
-    return _chat_names(_read("sync_chats"))
+    """已开启本地同步的已知会话。"""
+    return _chat_preference_names(_SYNC, True)
 
 
 def muted_sync_chats() -> list[str]:
-    """在「新对话默认开启同步」模式下手动关闭同步的会话黑名单。"""
-    return _chat_names(_read("muted_sync_chats"))
+    """已关闭本地同步的已知会话。"""
+    return _chat_preference_names(_SYNC, False)
 
 
 def is_chat_synced(chat_name: str) -> bool:
-    title = conversation_name(chat_name)
-    if not title:
-        return False
-    if default_sync_on():
-        return title not in muted_sync_chats()
-    return title in sync_chats()
+    data = _read_config()
+    aliases = _chat_aliases(data.get("chat_aliases"))
+    title = resolve_title(chat_name, aliases)
+    return bool(title and title != MOMENTS_TITLE and _chat_on(title, data, _SYNC, aliases))
 
 
+@_config_transaction
 def set_chat_synced(chat_name: str, on: bool) -> list[str]:
     """即时开/关某个会话的本地落盘同步，并同步维护白/黑名单写回 config.json。"""
     title = conversation_name(chat_name)
-    enabled = sync_chats()
-    muted = muted_sync_chats()
+    enabled = _chat_names(_read(_SYNC.enabled))
+    muted = _chat_names(_read(_SYNC.disabled))
     if not title:
         return enabled
     if on:
@@ -402,13 +659,13 @@ def set_chat_synced(chat_name: str, on: bool) -> list[str]:
 
 
 def enabled_reply_chats() -> list[str]:
-    """在「新对话默认关闭伴聊」模式下按需开启了伴聊的会话白名单。"""
-    return _chat_names(_read("enabled_reply_chats"))
+    """已开启伴聊的已知会话。"""
+    return _chat_preference_names(_REPLY, True)
 
 
 def muted_reply_chats() -> list[str]:
-    """在「新对话默认开启伴聊」模式下手动关闭了伴聊的会话黑名单。"""
-    return _chat_names(_read("muted_reply_chats"))
+    """已关闭伴聊的已知会话。"""
+    return _chat_preference_names(_REPLY, False)
 
 
 def moments_comments() -> bool:
@@ -424,24 +681,25 @@ def moments_comments() -> bool:
 
 
 def is_chat_reply_muted(chat_name: str) -> bool:
-    title = resolve_title(chat_name)
+    data = _read_config()
+    aliases = _chat_aliases(data.get("chat_aliases"))
+    title = resolve_title(chat_name, aliases)
     if title == MOMENTS_TITLE:
         return not moments_comments()
     if not title:
-        return not default_companion_on()
-    if default_companion_on():
-        return title in muted_reply_chats()
-    return title not in enabled_reply_chats()
+        return not bool(data.get(_REPLY.default))
+    return not _chat_on(title, data, _REPLY, aliases)
 
 
+@_config_transaction
 def set_chat_reply_muted(chat_name: str, muted: bool) -> list[str]:
     """即时开/关某个会话的伴聊状态，并同步维护白/黑名单写回 config.json。"""
     title = resolve_title(chat_name)
-    cur_muted = muted_reply_chats()
+    cur_muted = _chat_names(_read(_REPLY.disabled))
     if title == MOMENTS_TITLE:
         save(moments_comments_on=not muted)
         return cur_muted
-    cur_enabled = enabled_reply_chats()
+    cur_enabled = _chat_names(_read(_REPLY.enabled))
     if not title:
         return cur_muted
     if muted:
@@ -492,6 +750,11 @@ def draft_base_url() -> str:
 def reply_target() -> bool:
     """群聊指定回复对象：开了才在界面上选回复给谁、才把对象喂给模型。默认关。"""
     return bool(_read("reply_target", False))
+
+
+def at_prefix() -> bool:
+    """填入回复时是否添加 @ 前缀。"""
+    return bool(_read("at_prefix", True))
 
 
 def thinking() -> bool:
@@ -582,6 +845,7 @@ def has_llm_key() -> bool:
 has_key = has_jev_key  # 旧名字：界面上「配没配好」问的就是判断模型这把 key
 
 
+@_config_transaction
 def save(relationship_text: str | None = None, context_n: int | None = None, *,
          jev_provider_text: str | None = None, jev_key_text: str | None = None,
          jev_model_text: str | None = None, draft_provider_text: str | None = None,
@@ -606,9 +870,10 @@ def save(relationship_text: str | None = None, context_n: int | None = None, *,
          connection_mode_text: str | None = None,
          cli_agent_text: str | None = None,
          cli_model_text: str | None = None,
+         codex_speed_text: str | None = None,
          use_jev_on: bool | None = None,
          moments_vision_on: bool | None = None,
-         moments_comments_on: bool | None = None) -> None:
+         moments_comments_on: bool | None = None, at_prefix_on: bool | None = None) -> None:
     """每个参数为空/None = 保留当前值。两把 key 写进程环境 + HKCU\\Environment，不写任何文件。"""
     data = _load_config()
     jev = jev_provider_text if jev_provider_text in JEV_PROVIDERS else jev_provider()
@@ -623,11 +888,47 @@ def save(relationship_text: str | None = None, context_n: int | None = None, *,
     mode_val = connection_mode() if connection_mode_text is None else ("cli" if str(connection_mode_text).strip().lower() == "cli" else "api")
     repo_val = update_repo() if update_repo_text is None else str(update_repo_text).strip()
     cdir_val = str(_read("collected_dir") or "").strip() if collected_dir_text is None else str(collected_dir_text).strip()
-    synced = sync_chats() if sync_chats_list is None else _chat_names(sync_chats_list)
-    muted_sync = muted_sync_chats() if muted_sync_chats_list is None else _chat_names(muted_sync_chats_list)
-    enabled_reply = enabled_reply_chats() if enabled_reply_chats_list is None else _chat_names(enabled_reply_chats_list)
-    muted = muted_reply_chats() if muted_reply_chats_list is None else _chat_names(muted_reply_chats_list)
+    aliases = _chat_aliases(data.get("chat_aliases"))
+    roster_updates = {
+        _SYNC.enabled: sync_chats_list, _SYNC.disabled: muted_sync_chats_list,
+        _REPLY.enabled: enabled_reply_chats_list, _REPLY.disabled: muted_reply_chats_list,
+    }
+    rosters = {key: _chat_names(data.get(key) if value is None else value, aliases)
+               for key, value in roster_updates.items()}
+    defaults = {
+        _SYNC.default: flag(default_sync_on_val, default_sync_on),
+        _REPLY.default: flag(default_companion_on_val, default_companion_on),
+    }
+    changed = [feature for feature in _CHAT_FEATURES if defaults[feature.default] != bool(data.get(feature.default))]
+    if changed:
+        for name in _registered_names(data, aliases):
+            _seed_chat_snapshot(data, name, name_saved=True)
+        turning_on = [feature for feature in changed if defaults[feature.default]]
+        if turning_on:
+            _preserve_disabled_history(data, aliases, turning_on)
+        for feature in changed:
+            keep_key, drop_key = ((feature.disabled, feature.enabled) if data.get(feature.default)
+                                  else (feature.enabled, feature.disabled))
+            kept = set(rosters[keep_key])
+            rosters[drop_key] = [name for name in rosters[drop_key] if name not in kept]
     chat_rels = chat_relationships() if chat_relationships_map is None else _relationships(chat_relationships_map)
+    if chat_relationships_map is not None or any(value is not None for value in roster_updates.values()):
+        remaining = _registered_names({**data, **rosters, "chat_relationships": chat_rels}, aliases)
+        for name in set(_registered_names(data, aliases)).difference(remaining):
+            flags = _snapshot_flags(_snapshots(data).get(_title_key(name)))
+            if flags:
+                _store_snapshot(data, name, flags)
+
+    # 老配置只有一个 cli_model。切换前把它留给原引擎，新引擎使用自己的默认值。
+    agent = keep(cli_agent_text, "cli_agent")
+    if agent and (agent != cli_agent() or cli_model_text is not None):
+        models = data.get("cli_models")
+        models = models.copy() if isinstance(models, dict) else {}
+        if cli_agent():
+            models[cli_agent()] = cli_model()
+        models[agent] = cli_model(agent) if cli_model_text is None else cli_model_text.strip()
+        data["cli_models"] = models
+        cli_model_text = models[agent]
 
     data.update({
         # 关系为空 = 只改别的开关（调试视图/同步开关那种单项保存），别把它写没了
@@ -637,6 +938,7 @@ def save(relationship_text: str | None = None, context_n: int | None = None, *,
         "draft_provider": draft, "draft_model": keep(draft_model_text, "draft_model"),
         "draft_base_url": keep(draft_base_url_text, "draft_base_url"),
         "reply_target": flag(reply_target_on, reply_target),
+        "at_prefix": flag(at_prefix_on, at_prefix),
         "thinking": flag(thinking_on, thinking),
         "check_update": flag(check_update_on, check_update),
         "update_repo": repo_val,
@@ -648,19 +950,18 @@ def save(relationship_text: str | None = None, context_n: int | None = None, *,
         "moments_vision": flag(moments_vision_on, moments_vision),
         "moments_comments": flag(moments_comments_on, moments_comments),
         "connection_mode": mode_val,
-        "cli_agent": keep(cli_agent_text, "cli_agent"),
+        "cli_agent": agent,
         "cli_model": keep(cli_model_text, "cli_model"),
         "use_jev": flag(use_jev_on, use_jev),
         "debug_view": flag(debug_view_on, debug_view),
         "theme": theme_val,
-        "default_companion_on": flag(default_companion_on_val, default_companion_on),
-        "default_sync_on": flag(default_sync_on_val, default_sync_on),
-        "sync_chats": synced,
-        "muted_sync_chats": muted_sync,
-        "enabled_reply_chats": enabled_reply,
-        "muted_reply_chats": muted,
+        **defaults,
+        **rosters,
         "chat_relationships": chat_rels,
     })
+    if codex_speed_text in ("standard", "fast"):
+        data["codex_speed"] = codex_speed_text
+    _seed_codex_speed(data)
     lang = _read("lang") if lang_text is None else lang_text.strip().lower()
     if lang is not None:
         data["lang"] = lang

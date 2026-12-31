@@ -54,6 +54,7 @@ class CodexNpmLaunchTest(unittest.TestCase):
             "OSC7577_TOKEN": "synthetic", "PROGRAM_RESUME_TOKEN": "synthetic",
         }
         for patcher in (
+            patch.dict(os.environ, {"CODEX_HOME": str(self.cwd)}),
             patch.object(cli.sys, "platform", "win32"),
             patch.object(cli.Path, "home", return_value=home),
             patch.object(cli.shutil, "which", return_value=str(self.node)),
@@ -111,6 +112,57 @@ class CodexNpmLaunchTest(unittest.TestCase):
         with patch.object(Path, "resolve", new=redirect):
             launch = cli._codex_npm_launch(str(self.shim), self.env, str(self.cwd))
         self.assertEqual(launch, (str(self.shim), self.env))
+
+    def test_initial_speed_only_recognizes_explicit_fast_selection(self):
+        config = self.cwd / "config.toml"
+        self.assertEqual(cli.codex_config_speed(), "standard")
+        for content, expected in (
+            ('[features]\nfast_mode = true', "standard"),
+            ('[profiles.other]\nservice_tier = "fast"', "standard"),
+            ('service_tier = "fast"\n[features]\nfast_mode = false', "standard"),
+            ('service_tier = "priority"', "fast"),
+            ('service_tier = "fast"', "fast"),
+            ('service_tier = ', None),
+        ):
+            config.write_text(content, encoding="utf-8-sig")
+            self.assertEqual(cli.codex_config_speed(), expected)
+
+    def test_codex_speed_precedence_preserves_isolation_and_reasoning(self):
+        config = self.cwd / "config.toml"
+        event = {"type": "item.completed", "item": {"type": "agent_message", "text": '["一","二","三"]'}}
+        for pref, global_speed, thinking, fast in (
+            ("fast", "fast", False, True), ("standard", "default", False, False),
+            ("standard", "fast", True, False), ("fast", "default", True, True),
+        ):
+            text = f'service_tier = "{global_speed}"\nnotify = ["do-not-import"]'
+            config.write_text(text, encoding="utf-8")
+            proc = Mock(stdout=io.BytesIO(json.dumps(event).encode()), stderr=io.BytesIO())
+            proc.poll.return_value = 0
+            with patch.object(cli, "codex_config_speed", side_effect=AssertionError("global speed read")), \
+                 patch.object(cli, "resolve_executable", return_value=str(self.shim)), \
+                 patch.object(cli.subprocess, "Popen", return_value=proc) as start:
+                cli.chat("codex", "测试", ["测试"], thinking=thinking, codex_speed=pref)
+            args = start.call_args.args[0]
+            self.assertEqual("--service-tier" in args, fast)
+            if fast:
+                self.assertEqual(args[args.index("--service-tier") + 1], "fast")
+            self.assertEqual(args[args.index("--effort") + 1], "high" if thinking else "low")
+            self.assertIn("--ignore-user-config", args)
+            self.assertNotIn("do-not-import", str(args))
+            self.assertEqual(config.read_text(encoding="utf-8"), text)
+
+    def test_other_cli_commands_never_receive_codex_tier(self):
+        for aid in set(cli.CLI_AGENTS) - {"codex"}:
+            runner = "_run_antigravity_process" if aid == "antigravity" else "_run_cli_process"
+            answer = (0, '["一","二","三"]', "")
+            if aid == "antigravity":
+                result = {"event": "result", "result": {"status": "SUCCESS", "response": answer[1]}}
+                answer = (0, json.dumps(result).encode(), b"")
+            with self.subTest(agent=aid), patch.object(cli, "resolve_executable", return_value=aid), \
+                 patch.object(cli, "_probe_antigravity_auth", return_value="signed_in"), \
+                 patch.object(cli, runner, return_value=answer) as run:
+                cli.chat(aid, "系统", ["测试"], codex_speed="fast")
+                self.assertNotIn("--service-tier", run.call_args.args[0])
 
     def test_chat_sends_same_prompt_and_flags_through_either_program(self):
         captured = []

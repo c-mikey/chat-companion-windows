@@ -1,14 +1,16 @@
 # -*- coding: utf-8 -*-
 """主流大厂 CLI Agent 统一接入层：检测安装与登录状态、一键自动安装、唤起登录、无黑框非交互调用。
 
-支持无需 API Key 直接复用本机已登录的大厂 Agent CLI（Claude Code / Codex / Gemini CLI / Qwen Code / OpenCode / Kimi CLI）。
+支持无需 API Key 直接复用本机已登录的 Agent CLI（包括 Antigravity CLI 和 Gemini CLI）。
 硬约束：绝不读取或复制任何凭据内容到本程序文件或日志，仅探测凭据文件是否存在以提示登录态。
 """
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -19,9 +21,15 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
+if sys.version_info >= (3, 11):
+    import tomllib
+else:
+    import tomli as tomllib
+
 from core.jev_client import JevError
 
 _CREATE_NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0
+CLAUDE_VISION_MIN_VERSION = (2, 1, 275)
 
 # 当前已核实的 npm codex.cmd 和 Codex 0.180.0 的 bin/codex.js 启动器。
 _CODEX_NPM_SHIM_SHA256 = "c54db6755e710c39703f7c37512f9e35ed41042d8080558d2b84b8d2694323c3"
@@ -100,7 +108,7 @@ class CliAgentSpec:
     name: str
     vendor: str
     cmd: str
-    install_kind: str        # "npm" | "pip"
+    install_kind: str        # "npm" | "pip" | "external"
     install_pkg: str
     login_cmd: tuple[str, ...]
     auth_files: tuple[str, ...]   # 相对于 HOME 或 APPDATA 的常见登录态文件路径（只做存在性判断）
@@ -145,6 +153,18 @@ CLI_AGENTS: dict[str, CliAgentSpec] = {
         auth_envs=("GEMINI_API_KEY", "GOOGLE_API_KEY"),
         default_hint="默认 Gemini",
     ),
+    "antigravity": CliAgentSpec(
+        id="antigravity",
+        name="Antigravity CLI",
+        vendor="Google",
+        cmd="agy",
+        install_kind="external",
+        install_pkg="https://antigravity.google/docs/getting-started/?tab=cli",
+        login_cmd=("agy", "login"),
+        auth_files=(),
+        auth_envs=(),
+        default_hint="默认 Antigravity 模型",
+    ),
     "qwen": CliAgentSpec(
         id="qwen",
         name="Qwen Code",
@@ -184,8 +204,30 @@ CLI_AGENTS: dict[str, CliAgentSpec] = {
 }
 
 
+class VisionUnavailable(JevError):
+    """图片无法在发送模型请求前准备就绪。"""
+
+
+def supports_vision(agent_id: str) -> bool:
+    """伴聊是否实现该 CLI 的原生图片输入。"""
+    return agent_id in {"codex", "claude"}
+
+
+def supports_thinking(agent_id: str) -> bool:
+    """伴聊是否能为该 CLI 显式选择本次请求的推理档位。"""
+    return agent_id in {"codex", "claude", "antigravity", "kimi"}
+
+
 def resolve_executable(cmd: str) -> str | None:
     """在 PATH 与常见 Windows npm/pnpm/bun/volta/Python 全局目录中解析可执行文件路径。"""
+    if cmd == "agy" and sys.platform == "win32":
+        # 官方 Windows CLI 是原生程序。只检查安装目录与绝对 PATH，避免 cwd 和批处理包装器。
+        local_appdata = os.environ.get("LOCALAPPDATA")
+        install_dirs = [Path(local_appdata) / "agy" / "bin"] if local_appdata else []
+        for directory in (*install_dirs, *map(Path, os.get_exec_path())):
+            if directory.is_absolute() and (candidate := directory / "agy.exe").is_file():
+                return str(candidate)
+        return None
     candidates = [f"{cmd}.cmd", f"{cmd}.exe", f"{cmd}.bat", cmd] if sys.platform == "win32" else [cmd]
     for name in candidates:
         hit = shutil.which(name)
@@ -317,14 +359,30 @@ def _has_auth(spec: CliAgentSpec) -> bool:
     return False
 
 
-def detect_agent(agent_id: str) -> dict:
+def detect_agent(agent_id: str, *, check_login: bool = True) -> dict:
     """探测单个 CLI Agent 状态：installed / logged_in / executable / status_text。"""
     spec = CLI_AGENTS[agent_id]
     exe = resolve_executable(spec.cmd)
     installed = bool(exe)
+    if agent_id == "antigravity":
+        auth_state = _antigravity_auth_state(exe) if exe and check_login else (
+            "unverified" if exe else "not_installed"
+        )
+        status_text = {
+            "not_installed": "未安装",
+            "unverified": "已安装 · 登录待确认",
+            "signed_out": "已安装 · 待登录",
+            "signed_in": "已登录",
+        }[auth_state]
+        return {
+            "id": spec.id, "name": spec.name, "vendor": spec.vendor,
+            "installed": installed, "logged_in": auth_state == "signed_in",
+            "executable": exe or "", "status_text": status_text,
+            "auth_state": auth_state,
+        }
     logged_in = installed and _has_auth(spec)
     if logged_in:
-        status_text = "已登录可用"
+        status_text = "检测到凭据"
     elif installed:
         status_text = "已安装 · 待登录"
     else:
@@ -340,8 +398,8 @@ def detect_agent(agent_id: str) -> dict:
     }
 
 
-def detect_all() -> list[dict]:
-    return [detect_agent(aid) for aid in CLI_AGENTS]
+def detect_all(*, check_login: bool = True) -> list[dict]:
+    return [detect_agent(aid, check_login=check_login) for aid in CLI_AGENTS]
 
 
 def find_best_ready_agent() -> str | None:
@@ -351,7 +409,7 @@ def find_best_ready_agent() -> str | None:
         if st["logged_in"]:
             return st["id"]
     for st in statuses:
-        if st["installed"]:
+        if st["installed"] and st["id"] != "antigravity":
             return st["id"]
     return None
 
@@ -359,6 +417,8 @@ def find_best_ready_agent() -> str | None:
 def install_agent(agent_id: str, on_progress: Callable[[str], None] | None = None) -> tuple[bool, str]:
     """一键安装指定 CLI Agent（npm install -g 或 pip install），返回 (成功与否, 结果说明)。"""
     spec = CLI_AGENTS[agent_id]
+    if spec.install_kind == "external":
+        return False, f"请按 {spec.name} 官方指南安装：{spec.install_pkg}"
     if spec.install_kind == "npm":
         npm = resolve_executable("npm")
         if not npm:
@@ -404,6 +464,16 @@ def launch_login_terminal(agent_id: str) -> tuple[bool, str]:
         return False, f"{spec.name} 尚未安装，请先点击「一键安装」。"
     try:
         if sys.platform == "win32":
+            if agent_id == "antigravity":
+                env = _env_with_system_proxy()
+                env["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true"
+                subprocess.Popen(
+                    [exe, *spec.login_cmd[1:]],
+                    cwd=tempfile.gettempdir(),
+                    env=env,
+                    creationflags=subprocess.CREATE_NEW_CONSOLE,
+                )
+                return True, "已打开 Antigravity CLI 登录终端。完成授权后刷新检测。"
             notice = f"正在启动 {spec.name}，首次加载可能需要几秒，请稍候..."
             subprocess.Popen(
                 ["cmd.exe", "/k", "echo", notice, "&", "call", exe, *spec.login_cmd[1:]],
@@ -528,6 +598,200 @@ def _run_cli_process(
         t_err.join(timeout=0.5)
 
 
+def _antigravity_env(profile: Path) -> dict[str, str]:
+    """单独的运行目录和最小环境。Google OAuth 由 CLI 从系统凭据管理器读取。"""
+    keep = {
+        "SYSTEMROOT", "WINDIR", "SYSTEMDRIVE", "COMSPEC", "PATHEXT",
+        "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+        "SSL_CERT_FILE", "SSL_CERT_DIR",
+    }
+    env = _env_with_system_proxy({key: value for key, value in os.environ.items() if key.upper() in keep})
+    gemini = profile / ".gemini"
+    data = gemini / "antigravity-cli"
+    data.mkdir(parents=True)
+    env.update(
+        HOME=str(profile), USERPROFILE=str(profile),
+        APPDATA=str(profile), LOCALAPPDATA=str(profile),
+        XDG_CONFIG_HOME=str(profile), XDG_DATA_HOME=str(profile), XDG_CACHE_HOME=str(profile),
+        TEMP=str(profile), TMP=str(profile), TMPDIR=str(profile),
+        PATH=os.defpath,
+        GIT_CEILING_DIRECTORIES=str(profile),
+        GIT_CONFIG_NOSYSTEM="1",
+        ANTIGRAVITY_GEMINI_DIR=str(gemini),
+        ANTIGRAVITY_APP_DATA_DIR=str(data),
+        AGY_CLI_DISABLE_AUTO_UPDATE="true",
+        AGY_CLI_NONINTERACTIVE_HEADLESS="true",
+    )
+    if sys.platform == "win32":
+        windows = Path(env.get("SYSTEMROOT", r"C:\Windows"))
+        env["PATH"] = os.pathsep.join((str(windows / "System32"), str(windows)))
+        env["HOMEDRIVE"], env["HOMEPATH"] = os.path.splitdrive(str(profile))
+    return env
+
+
+def _run_cli_bytes(
+    cmd: list[str], *, cwd: Path, env: dict[str, str], timeout: float,
+    stdin: bytes | None = None, cancelled: Callable[[], bool] | None = None,
+) -> tuple[int, bytes, bytes]:
+    """持续读取输出，避免尚未取 stdin 的 CLI 阻塞超时或取消。"""
+    if cancelled and cancelled():
+        raise JevError("本次起草已取消")
+    proc = subprocess.Popen(
+        cmd, stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=cwd, env=env,
+        creationflags=_CREATE_NO_WINDOW,
+    )
+    done = threading.Event()
+    result: tuple[bytes, bytes] | None = None
+    error: Exception | None = None
+
+    def communicate() -> None:
+        nonlocal result, error
+        try:
+            result = proc.communicate(input=stdin)
+        except Exception as exc:
+            error = exc
+        finally:
+            done.set()
+
+    worker = threading.Thread(target=communicate, daemon=True)
+    try:
+        worker.start()
+        deadline = time.monotonic() + timeout
+        while True:
+            if cancelled and cancelled():
+                raise JevError("本次起草已取消")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise subprocess.TimeoutExpired(cmd, timeout)
+            if done.wait(min(remaining, 0.1) if cancelled else remaining):
+                break
+        if cancelled and cancelled():
+            raise JevError("本次起草已取消")
+        if error is not None:
+            raise error
+        assert result is not None and proc.returncode is not None
+        return proc.returncode, *result
+    finally:
+        if not done.is_set() or proc.poll() is None:
+            _kill_proc_tree(proc, force=True)
+            if proc.poll() is None:
+                proc.kill()
+            if worker.is_alive():
+                worker.join(timeout=1)
+
+
+_run_antigravity_process = _run_cli_bytes
+
+
+def _probe_antigravity_auth(
+    exe: str, cwd: Path, env: dict[str, str], timeout: float = 4,
+    cancelled: Callable[[], bool] | None = None,
+) -> str:
+    try:
+        rc, stdout, stderr = _run_antigravity_process(
+            [exe, "--no-server", "login", "--status"],
+            cwd=cwd, env=env, timeout=timeout, cancelled=cancelled,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return "unverified"
+    if rc == 0:
+        return "signed_in"
+    status = (stdout + stderr).decode("utf-8", errors="replace").casefold()
+    if rc == 1 and any(text in status for text in ("not logged in", "not signed in", "no active session")):
+        return "signed_out"
+    return "unverified"
+
+
+def _antigravity_auth_state(exe: str) -> str:
+    try:
+        with tempfile.TemporaryDirectory(prefix="jev_agy_", ignore_cleanup_errors=True) as directory:
+            profile = Path(directory)
+            return _probe_antigravity_auth(exe, profile, _antigravity_env(profile))
+    except OSError:
+        return "unverified"
+
+
+def _chat_antigravity(
+    exe: str, prompt: str, model: str, timeout: float, thinking: bool,
+    cancelled: Callable[[], bool] | None,
+) -> str:
+    deadline = time.monotonic() + timeout
+    with tempfile.TemporaryDirectory(prefix="jev_agy_", ignore_cleanup_errors=True) as directory:
+        profile = Path(directory)
+        workspace = profile / "workspace"
+        workspace.mkdir()
+        env = _antigravity_env(profile)
+        # 先在同一隔离环境确认 OAuth，避免未登录时 CLI 自己打开登录浏览器。
+        auth_state = _probe_antigravity_auth(exe, workspace, env, min(4, timeout), cancelled)
+        if auth_state == "signed_out":
+            raise JevError("Antigravity CLI 需要登录，请在设置中打开终端完成 Google 授权")
+        if auth_state != "signed_in":
+            raise JevError("无法确认 Antigravity CLI 登录状态，请更新 CLI 后刷新检测")
+        settings = profile / "settings.json"
+        settings.write_text(json.dumps({
+            "toolPermission": "strict",
+            "allowNonWorkspaceAccess": False,
+            "useG1Credits": False,
+            "showHeadlessSessions": False,
+            "trustedWorkspaces": [str(workspace)],
+            "permissions": {
+                "deny": [
+                    "read_file(*)", "write_file(*)", "read_url(*)", "execute_url(*)",
+                    "command(*)", "mcp(*)",
+                ],
+            },
+        }), encoding="utf-8")
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise subprocess.TimeoutExpired(exe, timeout)
+        cmd = [
+            exe, "--no-server", "--mode", "plan", "--sandbox",
+            "--disable-slash-commands", "--settings", str(settings),
+            "--input-format", "stream-json", "--output-format", "stream-json",
+            "--print-timeout", f"{remaining:.3f}s",
+        ]
+        if model:
+            cmd.append(f"--model={model}")
+        if thinking:
+            cmd.extend(("--effort", "high"))
+
+        # 聊天中的 @ 按普通文字发送，不能被 CLI 解析为文件或已有会话的附件。
+        request = {"event": "user", "message": {"content": prompt.replace("@", "＠")}}
+        rc, stdout, stderr = _run_antigravity_process(
+            cmd, stdin=(json.dumps(request, ensure_ascii=False) + "\n").encode("utf-8"),
+            cwd=workspace, env=env, timeout=remaining,
+            cancelled=cancelled,
+        )
+
+    results = []
+    for line in stdout.decode("utf-8-sig", errors="replace").splitlines():
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(event, dict) and event.get("event") == "result":
+            results.append(event.get("result"))
+    result = results[0] if len(results) == 1 and isinstance(results[0], dict) else {}
+    response = result.get("response")
+    if rc == 0 and result.get("status") == "SUCCESS" and isinstance(response, str) and response.strip():
+        return response.strip()
+    if result.get("status") in ("CANCELED", "INTERRUPTED"):
+        raise JevError("本次起草已取消")
+    diagnostics = (stderr.decode("utf-8", errors="replace") + str(result.get("error", ""))).casefold()
+    if any(text in diagnostics for text in ("authentication required", "not logged in", "not signed in", "please sign in")):
+        raise JevError("Antigravity CLI 需要登录，请在设置中打开终端完成 Google 授权")
+    if any(text in diagnostics for text in ("deadline exceeded", "timed out")):
+        raise JevError(f"Antigravity CLI 响应超时（>{int(timeout)}s）")
+    if any(text in diagnostics for text in ("invalid model selection", "unknown model", "not recognized as a known model")):
+        raise JevError("Antigravity CLI 不支持所选模型或推理档位，请检查模型设置")
+    if any(text in diagnostics for text in ("unknown flag", "flag provided but not defined", "unrecognized option")):
+        raise JevError("Antigravity CLI 版本不支持伴聊的安全选项，请按官方指南更新")
+    if rc == 0 and not result:
+        raise JevError("Antigravity CLI 返回格式异常，请检查 CLI 版本")
+    raise JevError("Antigravity CLI 未返回有效内容，请检查登录、额度和网络后再试")
+
+
 def _read_text_quiet(path: str) -> str:
     try:
         if os.path.isfile(path) and os.path.getsize(path) > 0:
@@ -556,20 +820,105 @@ def _looks_like_complete_output(text: str) -> bool:
     return False
 
 
+def codex_config_speed() -> str | None:
+    """只用于首次初始化伴聊的速度偏好。起草时不读取全局配置。"""
+    home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+    try:
+        config = tomllib.loads((home / "config.toml").read_text(encoding="utf-8-sig"))
+    except FileNotFoundError:
+        return "standard"
+    except (OSError, ValueError):
+        return None
+    features = config.get("features", {})
+    if not isinstance(features, dict):
+        return None
+    if features.get("fast_mode") is False:
+        return "standard"
+    return "fast" if config.get("service_tier") in ("fast", "priority") else "standard"
+
+
+def _chat_claude_with_image(
+    exe: str, prompt: str, model: str, timeout: float, thinking: bool,
+    image_bytes: bytes, env: dict[str, str], cancelled: Callable[[], bool] | None,
+) -> str:
+    # 朋友圈截图由 app.moments 编码为 JPEG。旧版 Claude 可能把附件缓存到用户目录。
+    with tempfile.TemporaryDirectory(prefix="jev_claude_") as directory:
+        workspace = Path(directory)
+        cli_env = {**env, "CLAUDE_CODE_TMPDIR": directory, "CLAUDE_CODE_DEBUG_LOGS_DIR": directory}
+        cli_env.pop("CLAUDE_CODE_EFFORT_LEVEL", None)
+        deadline = time.monotonic() + max(timeout, 40.0 if thinking else 25.0)
+        min_version = ".".join(map(str, CLAUDE_VISION_MIN_VERSION))
+        version_error = f"Claude Code 看图需要 {min_version} 或更新版本，以便隔离临时图片"
+        try:
+            rc, version, _ = _run_cli_bytes(
+                [exe, "--version"], cwd=workspace, env=cli_env, timeout=5, cancelled=cancelled,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise VisionUnavailable(version_error) from exc
+        match = re.match(rb"\s*(\d+)\.(\d+)\.(\d+)\s+\(Claude Code\)", version)
+        if rc != 0 or not match or tuple(map(int, match.groups())) < CLAUDE_VISION_MIN_VERSION:
+            raise VisionUnavailable(version_error)
+        command = [
+            exe, "-p", "--safe-mode", "--no-session-persistence", "--no-chrome",
+            "--disable-slash-commands", "--strict-mcp-config", "--disallowedTools", "*",
+            "--max-turns", "1", "--verbose", "--input-format", "stream-json",
+            "--output-format", "stream-json", "--effort", "high" if thinking else "low",
+        ]
+        if model:
+            command += ["--model", model]
+        request = {
+            "type": "user",
+            "parent_tool_use_id": None,
+            "message": {"role": "user", "content": [
+                {"type": "text", "text": prompt},
+                {"type": "image", "source": {
+                    "type": "base64", "media_type": "image/jpeg",
+                    "data": base64.b64encode(image_bytes).decode("ascii"),
+                }},
+            ]},
+        }
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise subprocess.TimeoutExpired(exe, timeout)
+        rc, stdout, _ = _run_cli_bytes(
+            command, cwd=workspace, env=cli_env, timeout=remaining,
+            stdin=(json.dumps(request, ensure_ascii=False) + "\n").encode("utf-8"), cancelled=cancelled,
+        )
+    # 图片模式只接受成功的结束事件。失败时不返回可能含截图或提示词的 CLI 诊断。
+    results = []
+    for line in stdout.decode("utf-8-sig", errors="replace").splitlines():
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(event, dict) and event.get("type") == "result":
+            results.append(event)
+    if rc == 0 and len(results) == 1:
+        result = results[0]
+        answer = result.get("result")
+        if (result.get("subtype") == "success" and not result.get("is_error")
+                and isinstance(answer, str) and answer.strip()):
+            return answer.strip()
+    raise JevError("Claude Code 看图请求失败，请检查登录状态和所选模型的图片支持")
+
+
 def chat(agent_id: str, system: str, turns: list[str], model: str | None = None,
          timeout: float = 25, thinking: bool = False,
-         image_bytes: bytes | None = None, cancelled: Callable[[], bool] | None = None) -> str:
+         image_bytes: bytes | None = None, cancelled: Callable[[], bool] | None = None,
+         codex_speed: str = "standard") -> str:
     """通过本地已登录的 CLI Agent 执行一次无黑框纯文本/多模态生成。
 
     - thinking=False 时对支持推理深度的 CLI（如 Codex / Claude）传低推理档位；
     - thinking=True 时传高推理档位深度推敲；
-    - Codex 支持通过 -i 附带单条朋友圈临时图看图，并在 finally 中立即销毁临时文件绝不留存。
+    - 图片仅交给 supports_vision() 明确支持的 CLI。Codex 写入临时文件，Claude 通过标准输入接收。
     """
     if agent_id not in CLI_AGENTS:
         raise JevError(f"未知的 CLI Agent：{agent_id}")
     if cancelled and cancelled():
         raise JevError("本次起草已取消")
     spec = CLI_AGENTS[agent_id]
+    if image_bytes and not supports_vision(agent_id):
+        raise JevError(f"{spec.name} 在伴聊中只接收文字，请使用文字起草")
     exe = resolve_executable(spec.cmd)
     if not exe:
         raise JevError(f"未检测到 {spec.name}（{spec.cmd}），请先在设置页安装")
@@ -578,6 +927,8 @@ def chat(agent_id: str, system: str, turns: list[str], model: str | None = None,
     model_str = (model or "").strip()
 
     try:
+        if agent_id == "antigravity":
+            return _chat_antigravity(exe, prompt, model_str, timeout, thinking, cancelled)
         if agent_id == "codex":
             import queue as _queue
             import threading as _threading
@@ -602,19 +953,24 @@ def chat(agent_id: str, system: str, turns: list[str], model: str | None = None,
                     "--effort", "high" if thinking else "low",
                     "--json",
                 ]
+                # 标准用隔离后的默认档，Fast 只覆盖本次请求。
+                if codex_speed == "fast":
+                    cmd += ["--service-tier", "fast"]
                 if image_bytes:
-                    fd, tmp_img_path = tempfile.mkstemp(prefix="jev_moment_", suffix=".jpg")
+                    fd = None
                     try:
+                        fd, tmp_img_path = tempfile.mkstemp(prefix="jev_moment_", suffix=".jpg")
                         with os.fdopen(fd, "wb") as img_f:
+                            fd = None  # 文件对象已接管描述符，由 with 负责关闭。
                             img_f.write(image_bytes)
-                    except Exception:
-                        try:
-                            os.close(fd)
-                        except Exception:
-                            pass
-                        tmp_img_path = None
-                    if tmp_img_path:
-                        cmd += ["-i", tmp_img_path]
+                    except OSError as exc:
+                        if fd is not None:
+                            try:
+                                os.close(fd)
+                            except OSError:
+                                pass
+                        raise VisionUnavailable("无法写入 Codex CLI 临时图片") from exc
+                    cmd += ["-i", tmp_img_path]
                 if model_str:
                     cmd += ["-m", model_str]
                 cmd.append("-")
@@ -738,6 +1094,10 @@ def chat(agent_id: str, system: str, turns: list[str], model: str | None = None,
 
         cli_env = _env_with_system_proxy()
         if agent_id == "claude":
+            if image_bytes:
+                return _chat_claude_with_image(
+                    exe, prompt, model_str, timeout, thinking, image_bytes, cli_env, cancelled,
+                )
             cmd = [
                 exe, "-p", "--output-format", "text",
                 "--no-session-persistence",
@@ -777,12 +1137,29 @@ def chat(agent_id: str, system: str, turns: list[str], model: str | None = None,
                 cmd, timeout=timeout, env=cli_env, cwd=tempfile.gettempdir(),
             )
         else:  # kimi
-            cmd = [exe, "--print", "-p", prompt.replace("\r\n", "\n").replace("\n", " ")]
-            if model_str:
-                cmd += ["-m", model_str]
-            rc, stdout, stderr = _run_cli_process(
-                cmd, timeout=timeout, env=cli_env, cwd=tempfile.gettempdir(),
-            )
+            with tempfile.TemporaryDirectory(prefix="jev_kimi_") as directory:
+                workspace = Path(directory)
+                agent = workspace / "agent.yaml"
+                agent.write_text(
+                    "version: 1\nagent:\n  name: jev\n  system_prompt_path: ./system.md\n  tools: []\n",
+                    encoding="utf-8",
+                )
+                (workspace / "system.md").write_text(
+                    "Reply to the user directly, following the supplied drafting instructions.", encoding="utf-8",
+                )
+                skills = workspace / "skills"
+                skills.mkdir()
+                mcp = workspace / "mcp.json"
+                mcp.write_text('{"mcpServers":{}}', encoding="utf-8")
+                cmd = [
+                    exe, "--print", "--final-message-only", "--thinking" if thinking else "--no-thinking",
+                    "--agent-file", str(agent), "--skills-dir", str(skills), "--mcp-config-file", str(mcp),
+                ]
+                if model_str:
+                    cmd += ["-m", model_str]
+                rc, stdout, stderr = _run_cli_process(
+                    cmd, stdin_text=prompt, timeout=timeout, env=cli_env, cwd=directory,
+                )
 
         out = (stdout or "").strip()
         err_full = (stderr or "").strip()
@@ -790,7 +1167,7 @@ def chat(agent_id: str, system: str, turns: list[str], model: str | None = None,
             raise JevError(
                 "Gemini CLI 已停止普通个人账号 OAuth 调用，建议切用 Codex CLI，或配置 GEMINI_API_KEY / GOOGLE_CLOUD_PROJECT"
             )
-        if rc != 0 and not out:
+        if rc != 0:
             err_lines = [ln.strip() for ln in err_full.splitlines() if ln.strip() and not ln.strip().startswith("Warning:")]
             err = (err_lines[-1] if err_lines else err_full)[:160]
             raise JevError(f"{spec.name} 调用失败：{err or rc}")
@@ -807,6 +1184,6 @@ def chat(agent_id: str, system: str, turns: list[str], model: str | None = None,
 
 if __name__ == "__main__":
     all_st = detect_all()
-    assert len(all_st) == 6
+    assert len(all_st) == len(CLI_AGENTS)
     best = find_best_ready_agent()
     print("检测到 CLI Agents:", [(s["id"], s["status_text"]) for s in all_st], "推荐自动连接:", best)

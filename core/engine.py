@@ -34,7 +34,7 @@ def analyze(messages: list, relationship: str, model: str | None = None,
             persona_note: str = "",
             on_partial=None,
             cli_agent: str | None = None,
-            use_jev: bool = True, cancelled=None) -> dict:
+            use_jev: bool = True, cancelled=None, codex_speed: str = "standard") -> dict:
     """支持两种驱动：
     1. API Key 模式（支持 on_partial：起草与 Jev 并行，先展示可用候选）；
     2. CLI Agent 免 Key 模式（cli_agent 非空）：直接调用本地已登录的大厂 Agent CLI 一站式产出高质量 3 条候选；
@@ -64,7 +64,7 @@ def analyze(messages: list, relationship: str, model: str | None = None,
             base_url=base_url, timeout=max(timeout, 25) if cli_agent else timeout,
             keep=context, reply_to=reply_to, style=style, thinking=thinking,
             guidance=None, extra_samples=extra_samples, persona_note=persona_note,
-            cli_agent=cli_agent, cancelled=cancelled,
+            cli_agent=cli_agent, cancelled=cancelled, codex_speed=codex_speed,
             on_incomplete=lambda items: _preview(items, filling=True),
         )
 
@@ -122,7 +122,7 @@ def analyze(messages: list, relationship: str, model: str | None = None,
                                       guidance=guidance_text(answers) if (judged and not is_group) else None,
                                       extra_samples=extra_samples,
                                       persona_note=persona_note,
-                                      cli_agent=cli_agent)
+                                      cli_agent=cli_agent, codex_speed=codex_speed)
         if not candidates:
             raise JevError("起草结果没有可用候选回复")
 
@@ -180,9 +180,10 @@ def analyze_moment(
     extra_samples: list[str] | None = None,
     persona_note: str = "",
     cli_agent: str | None = None,
+    codex_speed: str = "standard",
 ) -> dict:
     """单条微信朋友圈评论分析入口：返回与聊天建议完全同构的结果 dict，直接复用底部歌词条展示。"""
-    candidates = draft_moment_comments(
+    candidates, used_vision = draft_moment_comments(
         ocr_lines,
         image_bytes=image_bytes,
         reply_to=reply_to,
@@ -196,6 +197,7 @@ def analyze_moment(
         extra_samples=extra_samples,
         persona_note=persona_note,
         cli_agent=cli_agent,
+        codex_speed=codex_speed,
     )
     return {
         "candidates": candidates,
@@ -206,7 +208,7 @@ def analyze_moment(
         "usage": {},
         "reply_to": reply_to,
         "scene": "moments",
-        "used_vision": bool(image_bytes),
+        "used_vision": used_vision,
     }
 
 

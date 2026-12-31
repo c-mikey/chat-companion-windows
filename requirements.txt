@@ -5,6 +5,7 @@ windows-capture               # Windows Graphics Capture, captures GPU-composite
 PySide6-Fluent-Widgets        # overlay UI (pulls in PySide6)
 pywin32                       # Windows taskbar identity and relaunch properties
 pillow                        # only for the synthetic images in probe/
+tomli>=2; python_version < "3.11"  # Codex speed preference (tomllib on 3.11+)
 
 # model SDKs: one official client per protocol, no hand-written HTTP (see core/llm.py)
 openai                        # OpenAI Chat Completions: DeepSeek, OpenRouter, Moonshot, GLM, Qwen, ...

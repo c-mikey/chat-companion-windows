@@ -1,35 +1,30 @@
 # -*- coding: utf-8 -*-
-"""Apple HIG 风格设置窗口（原生 Windows 标题栏 + Apple 视觉规范）。
-
-设计规范：
-- 窗口框架尊重 Windows 原生系统标题栏与最小化/关闭按钮，并通过 DWM 属性随深浅色同步标题栏外观；
-- 内部严格采用 Apple 系统语义色（浅色 #F5F5F7 / #ECEEF1 / #FFFFFF / #007AFF；深色 #1C1C1E / #242528 / #2C2C2E / #0A84FF）；
-- 经典全高侧边导航栏 + 彩色圆角方底矢量图标 + 胶囊拨动开关（#34C759）+ 凹槽分段控制器 + 圆角分组卡片与发丝线；
-- 浅色 / 深色可视化缩略图外观卡片，支持一键切换；
-- CLI Agent 状态在后台线程异步检测，打开设置页零阻塞；关闭窗口仅隐藏，绝不退出后台运行。
-"""
+"""带 Windows 原生标题栏、分组导航和独立模型选择的设置窗口。"""
 from __future__ import annotations
 
+import json
 import os
+from pathlib import Path
 import threading
 from html import escape
 from types import SimpleNamespace
 
-from PySide6.QtCore import QObject, QPointF, QRectF, QSize, QSortFilterProxyModel, QStringListModel, Qt, QTimer, QUrl, Signal
+from PySide6.QtCore import QEasingCurve, QVariantAnimation, QObject, QPointF, QRectF, QSize, QSortFilterProxyModel, QStringListModel, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import (
-    QBrush, QColor, QDesktopServices, QFont, QLinearGradient, QPainter, QPainterPath, QPen, QTextLayout,
+    QColor, QDesktopServices, QFont, QIcon, QKeySequence, QShortcut, QLinearGradient, QPainter, QPainterPath, QPen, QTextLayout, QTransform,
 )
 from PySide6.QtWidgets import (
     QButtonGroup, QCheckBox, QComboBox, QDialog, QFileDialog, QFrame, QGridLayout, QHBoxLayout, QLabel,
-    QLineEdit, QListView, QPlainTextEdit, QPushButton, QScrollArea, QSizePolicy, QSpinBox,
+    QLineEdit, QListView, QMessageBox, QPlainTextEdit, QPushButton, QScrollArea, QSizePolicy, QSpinBox,
     QStackedWidget, QStyle, QStyledItemDelegate, QVBoxLayout, QWidget,
 )
 from qfluentwidgets import FluentIcon
 
-from app import collector, persona, settings, window_track
+from app import collector, persona, settings, update, window_track
 from app.i18n import T
+from app.rail_shape import rail_outline
 from app.version import VERSION
-from core import cli_agents, jev_client, llm, providers
+from core import cli_agents, draft, jev_client, llm, providers
 
 _LOG_LINES = 300
 _RELATIONSHIPS = list(settings.RELATIONSHIP_PRESETS) + [("自定义", None)]
@@ -37,7 +32,7 @@ _RELATIONSHIPS = list(settings.RELATIONSHIP_PRESETS) + [("自定义", None)]
 _APPLE = {
     "light": {
         "canvas": "#f5f5f7",
-        "sidebar": "#eceef1",
+        "sidebar": "#e9edf4",
         "card": "#ffffff",
         "card_dim": "#f2f3f6",
         "outer_well": "#ebedf1",
@@ -45,53 +40,57 @@ _APPLE = {
         "win_border": "rgba(0, 0, 0, 28)",
         "hairline": "rgba(0, 0, 0, 15)",
         "text": "#1d1d1f",
-        "text_sec": "#86868b",
-        "accent": "#007aff",
+        "text_sec": "#666972",
+        "accent": "#0072ed",
         "accent_hover": "#0066d6",
-        "accent_soft": "rgba(0, 122, 255, 24)",
+        "accent_soft": "#d0e3fc",
         "green": "#34c759",
         "green_soft": "rgba(52, 199, 89, 36)",
-        "green_text": "#1d8a3a",
+        "green_text": "#17793c",
         "idle_pill_bg": "rgba(120, 120, 128, 28)",
-        "orange": "#ff9500",
+        "orange": "#945100",
         "red": "#ff3b30",
-        "input_bg": "#ffffff",
-        "input_border": "rgba(0, 0, 0, 32)",
-        "btn_bg": "#ffffff",
+        "input_bg": "#f7f7f9",
+        "input_border": "rgba(0, 0, 0, 26)",
+        "btn_bg": "#f0f0f3",
         "btn_hover": "#f0f0f2",
-        "seg_track": "#e3e3e8",
+        "seg_track": "#e8e9ee",
+        "seg_border": "#b8bbc4",
         "seg_active": "#ffffff",
+        "seg_focus": "#0066cc",
         "toggle_off": "#d1d1d6",
-        "nav_hover": "rgba(0, 0, 0, 12)",
+        "nav_hover": "#dfe4ec",
     },
     "dark": {
-        "canvas": "#1c1c1e",
-        "sidebar": "#242528",
-        "card": "#2c2c2e",
+        "canvas": "#1c1c1f",
+        "sidebar": "#25262b",
+        "card": "#2c2c30",
         "card_dim": "#242427",
         "outer_well": "#222327",
         "card_border": "rgba(255, 255, 255, 20)",
         "win_border": "rgba(255, 255, 255, 28)",
         "hairline": "rgba(255, 255, 255, 18)",
         "text": "#f5f5f7",
-        "text_sec": "#98989d",
+        "text_sec": "#b1b1b9",
         "accent": "#0a84ff",
         "accent_hover": "#3399ff",
-        "accent_soft": "rgba(10, 132, 255, 42)",
+        "accent_soft": "#284869",
         "green": "#30d158",
         "green_soft": "rgba(48, 209, 88, 48)",
         "green_text": "#4cd964",
         "idle_pill_bg": "rgba(255, 255, 255, 22)",
-        "orange": "#ff9f0a",
+        "orange": "#ffbb5c",
         "red": "#ff453a",
         "input_bg": "#3a3a3c",
         "input_border": "rgba(255, 255, 255, 28)",
         "btn_bg": "#3a3a3c",
         "btn_hover": "#48484a",
-        "seg_track": "#2c2c2e",
-        "seg_active": "#48484a",
+        "seg_track": "#191a1e",
+        "seg_border": "#72747e",
+        "seg_active": "#555760",
+        "seg_focus": "#91caff",
         "toggle_off": "#48484a",
-        "nav_hover": "rgba(255, 255, 255, 14)",
+        "nav_hover": "#38393d",
     },
 }
 
@@ -108,27 +107,34 @@ class _CliWorkerSignal(QObject):
 
 
 class _AppleToggle(QCheckBox):
-    """原生 macOS / iOS 胶囊拨动开关（38×22px，#34C759 苹果绿，带柔和白圆滑块）。"""
+    """保留原生复选框的键盘操作与辅助功能，滑块和热区分别绘制。"""
 
     checkedChanged = Signal(bool)
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self._theme = "light"
-        self.setFixedSize(38, 22)
+        self.setFixedSize(44, 44)
         self.setCursor(Qt.PointingHandCursor)
-        self.setFocusPolicy(Qt.NoFocus)
+        self.setFocusPolicy(Qt.StrongFocus)
+        self._slide = QVariantAnimation(self)
+        self._slide.setDuration(145)
+        self._slide.setEasingCurve(QEasingCurve.OutCubic)
+        self._slide.valueChanged.connect(lambda _: self.update())
+        self.toggled.connect(self._move_thumb)
         self.toggled.connect(self.checkedChanged.emit)
 
-    def set_theme(self, mode: str):
+    def _move_thumb(self, checked):
+        if self.isVisible():
+            start = self._slide.currentValue() if self._slide.state() == QVariantAnimation.Running else float(not checked)
+            self._slide.stop()
+            self._slide.setStartValue(start)
+            self._slide.setEndValue(float(checked))
+            self._slide.start()
+
+    def set_theme(self, mode):
         self._theme = mode
         self.update()
-
-    def setOnText(self, _text: str):
-        pass
-
-    def setOffText(self, _text: str):
-        pass
 
     def hitButton(self, pos):
         return self.rect().contains(pos)
@@ -138,22 +144,24 @@ class _AppleToggle(QCheckBox):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
         if not self.isEnabled():
-            p.setOpacity(0.42)
-        track_color = QColor(pal["green"] if self.isChecked() else pal["toggle_off"])
+            p.setOpacity(0.45)
+        track = QRectF(4, 11, 36, 22)
+        if self.hasFocus():
+            p.setPen(QPen(QColor(pal["seg_focus"]), 1.5))
+            p.drawRoundedRect(track.adjusted(-2, -2, 2, 2), 13, 13)
         p.setPen(Qt.NoPen)
-        p.setBrush(track_color)
-        p.drawRoundedRect(QRectF(0, 0, self.width(), self.height()), 11.0, 11.0)
-
-        # 白色圆形滑块 + 极轻投影
-        kx = self.width() - 20.0 if self.isChecked() else 2.0
-        p.setBrush(QColor(0, 0, 0, 26))
-        p.drawEllipse(QRectF(kx, 2.6, 18.0, 18.0))
+        p.setBrush(QColor(pal["green"] if self.isChecked() else pal["toggle_off"]))
+        p.drawRoundedRect(track, 11, 11)
+        value = self._slide.currentValue() if self._slide.state() == QVariantAnimation.Running else float(self.isChecked())
+        thumb = QRectF(6 + 14 * value, 13, 18, 18)
+        p.setBrush(QColor(0, 0, 0, 36))
+        p.drawEllipse(thumb.translated(0, 1))
         p.setBrush(QColor("#ffffff"))
-        p.drawEllipse(QRectF(kx, 2.0, 18.0, 18.0))
+        p.drawEllipse(thumb)
 
 
 class _NavItem(QPushButton):
-    """左侧导航项：22×22 彩色圆角图标 + 清晰文字，选中态为 Apple 系统蓝胶囊。"""
+    """侧栏导航。图标在选择前后保持原色。"""
 
     def __init__(self, kind: str, title: str, badge_bg: str, parent=None):
         super().__init__(parent)
@@ -165,9 +173,10 @@ class _NavItem(QPushButton):
         self._has_dot = False
         self.setCheckable(True)
         self.setAttribute(Qt.WA_Hover, True)
-        self.setFixedHeight(34)
+        self.setFixedHeight(44)
+        self.setAccessibleName(title)
         self.setCursor(Qt.PointingHandCursor)
-        self.setFocusPolicy(Qt.NoFocus)
+        self.setFocusPolicy(Qt.StrongFocus)
 
     def set_theme(self, mode: str):
         self._theme = mode
@@ -191,25 +200,20 @@ class _NavItem(QPushButton):
         pal = _APPLE[self._theme]
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
-        r = QRectF(self.rect())
+        r = QRectF(self.rect()).adjusted(1, 2, -1, -2)
+        if self.isChecked() or self._hovered or self.hasFocus():
+            p.setPen(QPen(QColor(pal["seg_focus"]), 1.5) if self.hasFocus() else Qt.NoPen)
+            p.setBrush(QColor(pal["accent_soft"] if self.isChecked() else pal["nav_hover"]))
+            p.drawRoundedRect(r, 11, 11)
 
-        if self.isChecked():
-            p.setPen(Qt.NoPen)
-            p.setBrush(QColor(pal["accent"]))
-            p.drawRoundedRect(r, 7.0, 7.0)
-        elif self._hovered:
-            p.setPen(Qt.NoPen)
-            p.setBrush(QColor(255, 255, 255, 14) if self._theme == "dark" else QColor(0, 0, 0, 12))
-            p.drawRoundedRect(r, 7.0, 7.0)
-
-        # 22x22 苹果彩色圆角小底块
-        icon_r = QRectF(8, (self.height() - 22.0) / 2.0, 22, 22)
+        icon_r = QRectF(10, (self.height() - 24) / 2, 24, 24)
         p.setPen(Qt.NoPen)
-        if self.isChecked():
-            p.setBrush(QColor(255, 255, 255, 48))
-        else:
-            p.setBrush(QColor(self._badge_bg))
-        p.drawRoundedRect(icon_r, 5.5, 5.5)
+        color = QColor(self._badge_bg)
+        gradient = QLinearGradient(icon_r.topLeft(), icon_r.bottomLeft())
+        gradient.setColorAt(0, color.lighter(122))
+        gradient.setColorAt(1, color.darker(108))
+        p.setBrush(gradient)
+        p.drawRoundedRect(icon_r, 6.5, 6.5)
 
         # 内部 1.25px 纯白纤细矢量图标
         cx, cy = icon_r.center().x(), icon_r.center().y()
@@ -238,17 +242,17 @@ class _NavItem(QPushButton):
                 p.setBrush(Qt.NoBrush)
 
         # 文本
-        p.setPen(QColor("#ffffff" if self.isChecked() else pal["text"]))
+        p.setPen(QColor(pal["text"]))
         f = QFont(self.font())
-        f.setPointSizeF(9.5)
+        f.setPixelSize(14)
         f.setWeight(QFont.Medium if self.isChecked() else QFont.Normal)
         p.setFont(f)
-        p.drawText(QRectF(38, 0, self.width() - 46, self.height()), Qt.AlignVCenter | Qt.AlignLeft, self._title)
+        p.drawText(QRectF(44, 0, self.width() - 54, self.height()), Qt.AlignVCenter | Qt.AlignLeft, self._title)
 
         # 更新红点
         if self._has_dot:
             p.setPen(Qt.NoPen)
-            p.setBrush(QColor("#ffffff" if self.isChecked() else pal["red"]))
+            p.setBrush(QColor(pal["red"]))
             p.drawEllipse(QPointF(self.width() - 12, self.height() / 2.0), 3.2, 3.2)
 
 
@@ -258,16 +262,18 @@ class _AppearanceCard(QPushButton):
     def __init__(self, preview_mode: str, title: str, subtitle: str, parent=None):
         super().__init__(parent)
         self._preview_mode = preview_mode  # "light" | "dark" | "auto"
+        self._glow = True
         self._title = title
-        self._subtitle = subtitle
         self._theme = "light"
         self._hovered = False
         self.setCheckable(True)
-        self.setMinimumSize(148, 134)
+        self.setMinimumSize(110, 114)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
-        self.setFixedHeight(134)
+        self.setFixedHeight(114)
         self.setCursor(Qt.PointingHandCursor)
-        self.setFocusPolicy(Qt.NoFocus)
+        self.setAccessibleName(title)
+        self.setToolTip(subtitle)
+        self.setFocusPolicy(Qt.StrongFocus)
 
     def set_theme(self, mode: str):
         self._theme = "dark" if mode == "dark" else "light"
@@ -283,24 +289,66 @@ class _AppearanceCard(QPushButton):
         self.update()
         super().leaveEvent(event)
 
+    def set_glow(self, enabled: bool):
+        if self._glow != enabled:
+            self._glow = enabled
+            self.update()
+
+    @staticmethod
+    def _window_outline(mini: QRectF) -> QPainterPath:
+        # 缩放真实挂耳并沿窗口四角继续描边，接缝处没有竖线。
+        ear = rail_outline()
+        bounds = ear.boundingRect()
+        scale = (mini.height() - 22) / bounds.height()
+        transform = QTransform()
+        transform.translate(mini.right(), mini.top() + 12)
+        transform.scale(scale, scale)
+        transform.translate(-bounds.left(), -bounds.top())
+        path = transform.map(ear)
+        x, y = mini.left(), mini.top()
+        right, bottom = mini.right() - 10, mini.bottom() - 10
+        for cx, cy, angle in ((right, bottom, 0), (x, bottom, -90), (x, y, 180), (right, y, 90)):
+            path.arcTo(QRectF(cx, cy, 10, 10), angle, -90)
+        path.closeSubpath()
+        return path
+
     def _draw_mini_scene(self, p: QPainter, thumb: QRectF, dark: bool):
-        bg_grad = QLinearGradient(thumb.topLeft(), thumb.bottomRight())
-        if dark:
-            bg_grad.setColorAt(0.0, QColor("#1e293b"))
-            bg_grad.setColorAt(1.0, QColor("#0f172a"))
-        else:
-            bg_grad.setColorAt(0.0, QColor("#dbeafe"))
-            bg_grad.setColorAt(1.0, QColor("#ede9fe"))
-        p.setPen(Qt.NoPen)
-        p.setBrush(QBrush(bg_grad))
-        p.drawRoundedRect(thumb, 8.0, 8.0)
+        # 主题预览在任意显示比例下保持矢量边缘。
+        p.save()
+        clip = QPainterPath()
+        clip.addRoundedRect(thumb, 8, 8)
+        p.setClipPath(clip, Qt.IntersectClip)
+        sky = QLinearGradient(thumb.topLeft(), thumb.bottomRight())
+        sky.setColorAt(0, QColor("#23235f" if dark else "#8bcaff"))
+        sky.setColorAt(0.62, QColor("#6456c5" if dark else "#a3adff"))
+        sky.setColorAt(1, QColor("#251756" if dark else "#ffcecf"))
+        p.fillRect(thumb, sky)
+        p.translate(thumb.topLeft())
+        p.scale(thumb.width() / 180, thumb.height() / 76)
+        for offset, color in ((0, "#8f8bea" if dark else "#ffd5df"), (11, "#4033a6" if dark else "#779bff"),
+                              (25, "#1e1965" if dark else "#5076d8")):
+            wave = QPainterPath()
+            wave.moveTo(0, 19 + offset)
+            wave.cubicTo(65, 66 + offset, 99, -3 + offset, 180, 15 + offset)
+            wave.lineTo(180, 76)
+            wave.lineTo(0, 76)
+            wave.closeSubpath()
+            p.fillPath(wave, QColor(color))
+        p.restore()
 
         # 微型聊天窗口
         mini = QRectF(thumb.left() + thumb.width() * 0.14, thumb.top() + 12.0,
                       thumb.width() * 0.68, thumb.height() - 22.0)
-        p.setBrush(QColor("#2c2c2e" if dark else "#ffffff"))
-        p.setPen(QPen(QColor(139, 92, 246, 150) if dark else QColor(99, 102, 241, 130), 1.0))
-        p.drawRoundedRect(mini, 5.0, 5.0)
+        p.setBrush(QColor("#2c2c30" if dark else "#ffffff"))
+        if self._glow:
+            border = QLinearGradient(mini.topLeft(), mini.bottomRight())
+            border.setColorAt(0, QColor("#3b82f6"))
+            border.setColorAt(0.55, QColor("#6366f1"))
+            border.setColorAt(1, QColor("#a855f7"))
+            p.setPen(QPen(border, 1.0))
+        else:
+            p.setPen(QPen(QColor(255, 255, 255, 24) if dark else QColor(0, 0, 0, 20), 0.8))
+        p.drawPath(self._window_outline(mini))
 
         # 顶栏 + 右上角纤细 Windows 控制键
         p.setPen(Qt.NoPen)
@@ -320,31 +368,15 @@ class _AppearanceCard(QPushButton):
         bw = mini.width() * 0.38
         p.drawRoundedRect(QRectF(mini.right() - bw - 8, mini.top() + 29, bw, 5.5), 2.5, 2.5)
 
-        # 右侧迷你蓝紫挂耳
-        ear = QRectF(mini.right() - 0.5, mini.top() + 13.0, 7.5, 22.0)
-        p.setBrush(QColor("#1e222b" if dark else "#ffffff"))
-        p.setPen(QPen(QColor("#6366f1"), 1.0))
-        p.drawRoundedRect(ear, 3.5, 3.5)
-
     def paintEvent(self, event):
         pal = _APPLE[self._theme]
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
-        outer = QRectF(self.rect()).adjusted(1.0, 1.0, -1.0, -1.0)
-
-        # 外卡选中/悬停轻底
-        if self.isChecked():
-            bg = QColor(10, 132, 255, 38) if self._theme == "dark" else QColor(0, 122, 255, 20)
-            p.setBrush(bg)
-            p.setPen(QPen(QColor(pal["accent"]), 1.6))
-            p.drawRoundedRect(outer, 10.0, 10.0)
-        elif self._hovered:
-            bg = QColor(255, 255, 255, 12) if self._theme == "dark" else QColor(0, 0, 0, 9)
-            p.setBrush(bg)
-            p.setPen(Qt.NoPen)
-            p.drawRoundedRect(outer, 10.0, 10.0)
-
-        thumb = QRectF(9.0, 9.0, self.width() - 18.0, 74.0)
+        thumb = QRectF(5, 5, self.width() - 10, 76)
+        if self.isChecked() or self.hasFocus() or self._hovered:
+            border = pal["accent"] if self.isChecked() else (pal["seg_focus"] if self.hasFocus() else pal["seg_border"])
+            p.setPen(QPen(QColor(border), 2.5 if self.isChecked() else 1.25))
+            p.drawRoundedRect(thumb.adjusted(-3, -3, 3, 3), 11, 11)
         if self._preview_mode == "auto":
             # 斜切半亮半暗，直观表达「自动跟随聊天窗主题」
             p.save()
@@ -369,157 +401,82 @@ class _AppearanceCard(QPushButton):
         p.setPen(QPen(QColor(255, 255, 255, 26) if self._theme == "dark" else QColor(0, 0, 0, 22), 1.0))
         p.drawRoundedRect(thumb, 8.0, 8.0)
 
-        # 标题 + 说明
+        # 标题
         p.setPen(QColor(pal["accent"] if self.isChecked() else pal["text"]))
         f = QFont(self.font())
-        f.setPointSizeF(9.5)
+        f.setPixelSize(14)
         f.setWeight(QFont.DemiBold if self.isChecked() else QFont.Medium)
         p.setFont(f)
         p.drawText(QRectF(4, 89, self.width() - 8, 20), Qt.AlignCenter, self._title)
 
-        p.setPen(QColor(pal["text_sec"]))
-        fs = QFont(self.font())
-        fs.setPointSizeF(8.0)
-        fs.setWeight(QFont.Normal)
-        p.setFont(fs)
-        p.drawText(QRectF(4, 108, self.width() - 8, 18), Qt.AlignCenter, self._subtitle)
 
-
-class _RadioDot(QWidget):
-    """苹果风单选圆点（选中时实心 Apple 蓝 + 中心白点，未选中时柔和灰空心环）。"""
+class _ChoiceBox(QComboBox):
+    """带双向箭头的菜单，保留系统下拉、键盘搜索和辅助功能。"""
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self._checked = False
-        self._theme = "light"
-        self.setFixedSize(18, 18)
+        self.setObjectName("appleCombo")
+        self.setView(QListView())
+        self.setMinimumHeight(30)
+        self.setCursor(Qt.PointingHandCursor)
 
-    def set_checked(self, on: bool):
-        if self._checked != on:
-            self._checked = on
-            self.update()
-
-    def set_theme(self, mode: str):
-        self._theme = mode
-        self.update()
+    def wheelEvent(self, event):
+        if self.view().isVisible():
+            super().wheelEvent(event)
+        else:
+            event.ignore()
 
     def paintEvent(self, event):
-        pal = _APPLE[self._theme]
+        super().paintEvent(event)
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
-        cx, cy = self.width() / 2.0, self.height() / 2.0
-        if self._checked:
+        x, y = self.width() - 14, self.height() / 2
+        p.setPen(QPen(self.palette().text().color(), 1.4, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        for d in (-1, 1):
+            p.drawLine(QPointF(x - 3, y + d * 2), QPointF(x, y + d * 5))
+            p.drawLine(QPointF(x, y + d * 5), QPointF(x + 3, y + d * 2))
+
+
+class _AgentMenuItem(QStyledItemDelegate):
+    """展开时同时展示各 CLI 的厂商和本机状态。"""
+
+    def __init__(self, window):
+        super().__init__(window)
+        self.window = window
+
+    def sizeHint(self, option, index):
+        return QSize(284, 46)
+
+    def paint(self, p, option, index):
+        aid = index.data(Qt.UserRole)
+        spec = cli_agents.CLI_AGENTS[aid]
+        st = self.window._cli_statuses.get(aid)
+        pal = _APPLE[self.window._theme]
+        p.save()
+        p.setRenderHint(QPainter.Antialiasing)
+        r = QRectF(option.rect).adjusted(4, 1, -4, -1)
+        if option.state & QStyle.State_Selected:
             p.setPen(Qt.NoPen)
-            p.setBrush(QColor(pal["accent"]))
-            p.drawEllipse(QPointF(cx, cy), 8.2, 8.2)
-            p.setBrush(QColor("#ffffff"))
-            p.drawEllipse(QPointF(cx, cy), 3.0, 3.0)
-        else:
-            p.setPen(QPen(QColor(pal["text_sec"]), 1.4))
-            p.setBrush(Qt.NoBrush)
-            p.drawEllipse(QPointF(cx, cy), 7.5, 7.5)
-
-
-class _ClickableHeader(QWidget):
-    """可整行点击的手风琴表头。"""
-
-    clicked = Signal()
-
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self.setCursor(Qt.PointingHandCursor)
-
-    def mousePressEvent(self, event):
-        if event.button() == Qt.LeftButton:
-            self.clicked.emit()
-            event.accept()
-            return
-        super().mousePressEvent(event)
-
-
-class _AgentTagCard(QPushButton):
-    """macOS 风格大厂 CLI Agent 标签卡：清晰两行排版 + 真实彩色状态微点 + Apple 蓝选中环。"""
-
-    def __init__(self, name: str, vendor: str, parent=None):
-        super().__init__(parent)
-        self._name = name
-        self._vendor = vendor
-        self._status = "未安装"
-        self._state = "missing"  # "ready" | "installed" | "missing"
-        self._theme = "light"
-        self._hovered = False
-        self.setCheckable(True)
-        self.setFixedHeight(50)
-        self.setCursor(Qt.PointingHandCursor)
-        self.setFocusPolicy(Qt.NoFocus)
-
-    def set_status(self, status_text: str, state: str):
-        self._status = status_text
-        self._state = state
-        self.update()
-
-    def set_theme(self, mode: str):
-        self._theme = mode
-        self.update()
-
-    def enterEvent(self, event):
-        self._hovered = True
-        self.update()
-        super().enterEvent(event)
-
-    def leaveEvent(self, event):
-        self._hovered = False
-        self.update()
-        super().leaveEvent(event)
-
-    def paintEvent(self, event):
-        pal = _APPLE[self._theme]
-        p = QPainter(self)
-        p.setRenderHint(QPainter.Antialiasing)
-        r = QRectF(self.rect()).adjusted(1.0, 1.0, -1.0, -1.0)
-
-        if self.isChecked():
-            bg = QColor(10, 132, 255, 36) if self._theme == "dark" else QColor(0, 122, 255, 18)
-            pen = QPen(QColor(pal["accent"]), 1.6)
-        elif self._hovered:
-            bg = QColor(58, 58, 60) if self._theme == "dark" else QColor(242, 242, 247)
-            pen = QPen(QColor(pal["accent"]), 1.0)
-        else:
-            bg = QColor("#252528") if self._theme == "dark" else QColor("#f9f9fb")
-            pen = QPen(QColor(255, 255, 255, 22) if self._theme == "dark" else QColor(0, 0, 0, 20), 1.0)
-        p.setBrush(bg)
-        p.setPen(pen)
-        p.drawRoundedRect(r, 9.0, 9.0)
-
-        # 第一行：Agent 名称（左）+ 厂商（右）
-        f_title = QFont(self.font())
-        f_title.setPointSizeF(9.2)
-        f_title.setWeight(QFont.DemiBold if self.isChecked() else QFont.Medium)
-        p.setFont(f_title)
-        p.setPen(QColor(pal["text"]))
-        p.drawText(QRectF(10, 7, self.width() - 20, 17), Qt.AlignLeft | Qt.AlignVCenter, self._name)
-
-        f_sub = QFont(self.font())
-        f_sub.setPointSizeF(7.8)
-        f_sub.setWeight(QFont.Normal)
-        p.setFont(f_sub)
-        p.setPen(QColor(pal["text_sec"]))
-        p.drawText(QRectF(10, 7, self.width() - 20, 17), Qt.AlignRight | Qt.AlignVCenter, self._vendor)
-
-        # 第二行：彩色状态微点 + 状态文案
-        dot_color = pal["green"] if self._state == "ready" else (
-            pal["accent"] if self._state == "installed" else "#aeaeb2"
-        )
+            p.setBrush(QColor(pal["accent_soft"]))
+            p.drawRoundedRect(r, 8, 8)
+        x = r.left() + 12
+        c = pal["green"] if st and st["logged_in"] else (pal["orange"] if st and st["installed"] else pal["text_sec"])
+        p.setBrush(QColor(c))
         p.setPen(Qt.NoPen)
-        p.setBrush(QColor(dot_color))
-        p.drawEllipse(QPointF(13.5, 35.0), 3.0, 3.0)
-
-        p.setPen(QColor(pal["text"] if self._state == "ready" else pal["text_sec"]))
-        p.drawText(QRectF(21, 26, self.width() - 28, 18), Qt.AlignLeft | Qt.AlignVCenter, self._status)
+        p.drawEllipse(QPointF(x, r.center().y()), 3.5, 3.5)
+        p.setPen(QColor(pal["text"]))
+        p.drawText(r.adjusted(24, 3, -8, -21), Qt.AlignVCenter, spec.name)
+        p.setPen(QColor(pal["text_sec"]))
+        f = p.font()
+        f.setPixelSize(12)
+        p.setFont(f)
+        p.drawText(r.adjusted(24, 21, -8, -3), Qt.AlignVCenter, spec.vendor)
+        p.drawText(r.adjusted(0, 0, -10, 0), Qt.AlignRight | Qt.AlignVCenter, self.window._agent_caption(st).removeprefix("● "))
+        p.restore()
 
 
 class _GroupCard(QFrame):
-    """Apple 系统设置分组白卡片（圆角 10px，内部每行之间带 14px 左缩进发丝线）。"""
+    """分组内各行通过缩进分隔线区分。"""
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -550,7 +507,7 @@ class _GroupCard(QFrame):
 
     def add_kv_row(
         self, title: str, control: QWidget, subtitle: str = "",
-        padding: tuple[int, int, int, int] = (14, 8, 14, 8),
+        padding: tuple[int, int, int, int] = (16, 6, 16, 6),
     ) -> QLabel:
         row = QWidget(self)
         rl = QHBoxLayout(row)
@@ -568,6 +525,9 @@ class _GroupCard(QFrame):
             s_lbl.setWordWrap(True)
             left.addWidget(s_lbl)
         rl.addLayout(left, 1)
+        if not control.accessibleName():
+            control.setAccessibleName(title)
+        row.setMinimumHeight(40)
         rl.addWidget(control, 0, Qt.AlignVCenter)
         self.add_row(row, padding=padding)
         return t_lbl
@@ -842,7 +802,7 @@ class _ChatListButton(QPushButton):
 
 
 class SettingsWindow(QWidget):
-    """原生 Windows 标题栏 + Apple HIG 内部视觉规范设置窗（840×588，全高侧栏 + 一屏展示）。"""
+    """Windows 原生窗口。标题和操作栏固定，各页内容独立滚动。"""
 
     def __init__(self, owner):
         super().__init__()
@@ -855,16 +815,22 @@ class SettingsWindow(QWidget):
         self._cli_detecting = False
 
         self.setObjectName("appleSettingsHost")
+        font = QFont(self.font())
+        font.setStyleStrategy(QFont.PreferAntialias)
+        font.setHintingPreference(QFont.PreferNoHinting)
+        self.setFont(font)
         self.setWindowTitle("Jev 伴聊 · 设置")
         self.setWindowFlags(
             Qt.Window
             | Qt.WindowTitleHint
             | Qt.WindowSystemMenuHint
+            | Qt.WindowMaximizeButtonHint
             | Qt.WindowMinimizeButtonHint
             | Qt.WindowCloseButtonHint
         )
-        self.setMinimumSize(780, 614)
-        self.resize(830, 636)
+        self.setMinimumSize(660, 480)
+        self.resize(886, min(720, max(480, self.screen().availableGeometry().height() - 64)))
+        self._loading = False
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
@@ -878,26 +844,34 @@ class SettingsWindow(QWidget):
         main_row.setContentsMargins(0, 0, 0, 0)
         main_row.setSpacing(0)
 
-        # ---- 左侧全高侧边导航栏（196px）----
+        # 左侧导航
         self.sidebar = QFrame(self.shell)
         self.sidebar.setObjectName("appleSidebar")
-        self.sidebar.setFixedWidth(196)
+        self.sidebar.setFixedWidth(204)
         sb = QVBoxLayout(self.sidebar)
-        sb.setContentsMargins(12, 16, 12, 14)
-        sb.setSpacing(4)
-
-        app_name = QLabel("Jev 伴聊", self.sidebar)
-        app_name.setObjectName("sidebarBrand")
-        sb.addWidget(app_name)
-        self.verLabel = QLabel(f"版本 {VERSION}", self.sidebar)
-        self.verLabel.setObjectName("rowSub")
-        sb.addWidget(self.verLabel)
-        sb.addSpacing(12)
+        sb.setContentsMargins(12, 22, 12, 20)
+        sb.setSpacing(1)
+        brand = QHBoxLayout()
+        brand.setContentsMargins(9, 0, 0, 0)
+        brand.setSpacing(11)
+        icon = QLabel()
+        icon.setPixmap(QIcon(str(Path(__file__).with_name("jev.ico"))).pixmap(QSize(38, 38), self.devicePixelRatioF()))
+        brand.addWidget(icon)
+        name = QVBoxLayout()
+        name.setSpacing(1)
+        name.addWidget(self._make_lbl("Jev 伴聊", "sidebarBrand"))
+        version = f"{VERSION[:-4]} · 开发版" if VERSION.endswith("-dev") else f"版本 {VERSION}"
+        self.verLabel = self._make_lbl(version, "rowSub")
+        self.verLabel.setToolTip(VERSION)
+        name.addWidget(self.verLabel)
+        brand.addLayout(name, 1)
+        sb.addLayout(brand)
+        sb.addSpacing(24)
 
         self._nav_group = QButtonGroup(self)
         self._nav_group.setExclusive(True)
         nav_defs = (
-            ("sync", "同步与记录", "#007aff"),
+            ("sync", "同步与记录", "#0072ed"),
             ("pref", "回复偏好", "#34c759"),
             ("model", "模型与 Agent", "#5856d6"),
             ("system", "外观与更新", "#636366"),
@@ -910,19 +884,25 @@ class SettingsWindow(QWidget):
         self._nav_group.idClicked.connect(self._select_tab)
 
         sb.addStretch(1)
-        bg_hint = QLabel("关闭窗口将保持后台静默运行", self.sidebar)
+        bg_hint = QLabel("关闭后仍在后台运行", self.sidebar)
+        bg_hint.setContentsMargins(9, 0, 5, 0)
         bg_hint.setObjectName("rowSub")
         bg_hint.setWordWrap(True)
         sb.addWidget(bg_hint)
         main_row.addWidget(self.sidebar)
 
         # ---- 右侧内容主画布 ----
+        pane = QHBoxLayout()
+        pane.setContentsMargins(0, 0, 0, 0)
+        pane.addStretch()
         self.contentFrame = QFrame(self.shell)
         self.contentFrame.setObjectName("appleCanvas")
+        self.contentFrame.setMaximumWidth(756)
+        self.contentFrame.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self.contentFrame.setFocusPolicy(Qt.ClickFocus)
         rl = QVBoxLayout(self.contentFrame)
-        rl.setContentsMargins(24, 16, 24, 14)
-        rl.setSpacing(10)
+        rl.setContentsMargins(24, 22, 24, 14)
+        rl.setSpacing(14)
 
         # 顶部页面标题栏
         self.pageTitle = QLabel("同步与记录", self.contentFrame)
@@ -943,27 +923,93 @@ class SettingsWindow(QWidget):
         foot = QHBoxLayout(self.footer)
         foot.setContentsMargins(0, 4, 0, 0)
         foot.setSpacing(8)
-        self.feedback = QLabel("", self.contentFrame)
-        self.feedback.setObjectName("feedbackLbl")
+        self.feedback = self._make_lbl("", "feedbackLbl")
+        self.feedback.setTextFormat(Qt.PlainText)
+        self.feedback.setWordWrap(True)
         foot.addWidget(self.feedback, 1)
-
-        done_btn = QPushButton("完成", self.contentFrame)
-        done_btn.setObjectName("appleSecondaryBtn")
-        done_btn.setFixedHeight(28)
-        done_btn.setCursor(Qt.PointingHandCursor)
-        done_btn.clicked.connect(self.hide)
-        foot.addWidget(done_btn)
-
-        self.saveButton = QPushButton("保存设置", self.contentFrame)
-        self.saveButton.setObjectName("applePrimaryBtn")
-        self.saveButton.setFixedHeight(28)
-        self.saveButton.setCursor(Qt.PointingHandCursor)
-        self.saveButton.clicked.connect(self._save)
+        self.feedbackTimer = QTimer(self)
+        self.feedbackTimer.setSingleShot(True)
+        self.feedbackTimer.timeout.connect(self.feedback.clear)
+        self.revertButton = self._button("还原", self.load)
+        foot.addWidget(self.revertButton)
+        self.saveButton = self._button("保存设置", self._save, primary=True)
         foot.addWidget(self.saveButton)
         rl.addWidget(self.footer)
-
-        main_row.addWidget(self.contentFrame, 1)
+        self._saveKey = QShortcut(QKeySequence.Save, self)
+        self._saveKey.activated.connect(lambda: self.saveButton.isVisible() and self.saveButton.click())
+        self._saved_fields = {}
+        for edit in (self.dirEdit, self.repoEdit, self.relEdit, self.styleEdit, self.cliModelEdit,
+                     self.jev.keyEdit, self.draft.keyEdit, self.baseEdit):
+            edit.textChanged.connect(self._update_save_state)
+        for field in (self.relationshipBox, self.jev.providerBox, self.jev.modelBox,
+                      self.draft.providerBox, self.draft.modelBox):
+            field.currentTextChanged.connect(self._update_save_state)
+        self.contextBox.valueChanged.connect(self._update_save_state)
+        self.jevEnableSwitch.toggled.connect(self._update_save_state)
+        pane.addWidget(self.contentFrame, 100)
+        pane.addStretch()
+        main_row.addLayout(pane, 1)
         self._select_tab(0)
+
+    def has_pending_edits(self):
+        return not self.saveButton.isHidden()
+
+    def _fields(self):
+        return {
+            "general": (self.dirEdit.text(), self.repoEdit.text(), self.relationshipBox.currentIndex(),
+                        self.relEdit.text(), self.styleEdit.text(), self.contextBox.value()),
+            "api": (self.draft.providerBox.currentIndex(), self.draft.modelBox.currentText(), self.baseEdit.text()),
+            "jev": (self.jev.providerBox.currentIndex(), self.jev.modelBox.currentText()),
+        }
+
+    def _pending_connection(self):
+        if self._conn_mode == "api":
+            return (settings.connection_mode() != "api" or bool(self.draft.keyEdit.text())
+                    or self._fields()["api"] != self._saved_fields["api"])
+        st = self._cli_statuses.get(self._cli_selected)
+        if self._cli_selected != settings.cli_agent() and (self._cli_detecting or (st and not st["logged_in"])):
+            return False
+        return (settings.connection_mode() != "cli" or self._cli_selected != settings.cli_agent()
+                or self.cliModelEdit.text() != settings.cli_model(self._cli_selected))
+
+    def _update_save_state(self):
+        if self._loading or not self._saved_fields:
+            return
+        now = self._fields()
+        saved = self._saved_fields
+        dirty = now["general"] != saved["general"] or self._pending_connection()
+        if self.jevEnableSwitch.isChecked():
+            dirty |= not settings.use_jev() or bool(self.jev.keyEdit.text()) or now["jev"] != saved["jev"]
+        self.saveButton.setVisible(bool(dirty))
+        self.revertButton.setVisible(bool(dirty))
+
+    @staticmethod
+    def _button(text, slot, *, primary=False):
+        b = QPushButton(text)
+        b.setObjectName("applePrimaryBtn" if primary else "appleSecondaryBtn")
+        b.setMinimumHeight(30)
+        b.setCursor(Qt.PointingHandCursor)
+        b.clicked.connect(slot)
+        return b
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        compact = self.width() < 800
+        self.sidebar.setFixedWidth(172 if compact else 204)
+        self.contentFrame.layout().setContentsMargins(16 if compact else 26, 20, 16 if compact else 26, 12)
+        self.listSearch.setFixedWidth(136 if compact else 206)
+        self.listHint.setVisible(not compact)
+
+    @staticmethod
+    def _scroll(page):
+        scroll = QScrollArea()
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        scroll.setWidget(page)
+        scroll.viewport().setAutoFillBackground(False)
+        page.setAutoFillBackground(False)
+        return scroll
 
     def _new_toggle(self, parent=None) -> _AppleToggle:
         t = _AppleToggle(parent)
@@ -981,6 +1027,14 @@ class SettingsWindow(QWidget):
         except Exception:
             pass
 
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if (event.type() == event.Type.ActivationChange and self.isActiveWindow()
+                and getattr(self, "_status_refresh", False)):
+            self._status_refresh = False
+            self._cli_note("")
+            self._refresh_cli_cards_async()
+
     def hideEvent(self, event):
         if not event.spontaneous() and self.internalWinId():
             window_track.set_taskbar_identity(int(self.internalWinId()), clear=True)
@@ -988,6 +1042,23 @@ class SettingsWindow(QWidget):
 
     def closeEvent(self, event):
         event.ignore()
+        if self.isVisible() and self.has_pending_edits():
+            prompt = QMessageBox(self)
+            prompt.setWindowTitle("保存设置")
+            prompt.setText("关闭前保存尚未应用的更改？")
+            save = prompt.addButton("保存", QMessageBox.AcceptRole)
+            discard = prompt.addButton("不保存", QMessageBox.DestructiveRole)
+            cancel = prompt.addButton("取消", QMessageBox.RejectRole)
+            prompt.setDefaultButton(save)
+            prompt.setEscapeButton(cancel)
+            window_track.set_native_dark_titlebar(int(prompt.winId()), self._theme == "dark")
+            prompt.exec()
+            if prompt.clickedButton() == save:
+                self._save()
+                if self.has_pending_edits():
+                    return
+            elif prompt.clickedButton() != discard:
+                return
         self.hide()
 
     def _select_tab(self, idx: int):
@@ -1009,24 +1080,62 @@ class SettingsWindow(QWidget):
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(12)
 
-        # 组 1：聊天记录落盘目录
+        heading = QHBoxLayout()
+        self.curChatLabel = _ChatHeading()
+        heading.addWidget(self.curChatLabel, 1)
+        self.correctNameButton = self._button("更正名称", lambda: self._correct_name(self._current_conversation()))
+        self.correctNameButton.setObjectName("correctName")
+        self.correctNameButton.setIconSize(QSize(13, 13))
+        self.correctNameButton.setAccessibleName("更正当前会话名称")
+        heading.addWidget(self.correctNameButton)
+        heading.setContentsMargins(0, 0, 4, 0)
+        lay.addLayout(heading)
+        sess_group = _GroupCard(page)
+        self.curSyncSwitch = self._new_toggle(sess_group)
+        self.curSyncSwitch.checkedChanged.connect(self._on_cur_sync_toggled)
+        sess_group.add_kv_row("同步聊天记录", self.curSyncSwitch, "将这个会话的新消息保存在本机。")
+        self.curReplySwitch = self._new_toggle(sess_group)
+        self.curReplySwitch.checkedChanged.connect(self._on_cur_reply_toggled)
+        sess_group.add_kv_row("伴聊建议", self.curReplySwitch, "关闭后隐藏建议，停止为这个会话调用模型。")
+        lay.addWidget(sess_group)
+        lay.addWidget(self._make_lbl("新会话默认设置", "sectionLabel"))
+        defaults = _GroupCard(page)
+        self.defaultSyncSwitch = self._new_toggle(defaults)
+        self.defaultSyncSwitch.checkedChanged.connect(self._default_sync_toggled)
+        self.defaultCompanionSwitch = self._new_toggle(defaults)
+        self.defaultCompanionSwitch.checkedChanged.connect(self._default_companion_toggled)
+        self.syncListButton = _ChatListButton()
+        self.replyListButton = _ChatListButton()
+        for title, toggle, button in (("同步聊天记录", self.defaultSyncSwitch, self.syncListButton),
+                                      ("伴聊建议", self.defaultCompanionSwitch, self.replyListButton)):
+            defaults.add_kv_row(title, toggle, padding=(16, 1, 16, 1))
+            toggle.setAccessibleName(f"新会话默认开启{title}")
+            button.clicked.connect(lambda checked=False, b=button: self._open_chat_list(b))
+        lay.addWidget(defaults)
+        lay.addWidget(self._make_lbl("会话名单", "sectionLabel"))
+        lists = _GroupCard(page)
+        for button in (self.syncListButton, self.replyListButton):
+            lists.add_row(button, padding=(0, 0, 0, 0))
+        lay.addWidget(lists)
+        lay.addWidget(self._make_lbl("本地记录", "sectionLabel"))
         dir_group = _GroupCard(page)
         dir_row = QWidget(dir_group)
         dl = QVBoxLayout(dir_row)
         dl.setContentsMargins(0, 0, 0, 0)
         dl.setSpacing(6)
-        dl.addWidget(self._make_lbl("聊天记录落盘目录（JSONL）", "rowTitle"))
+        dl.addWidget(self._make_lbl("存储位置", "rowTitle"))
         ctrl = QHBoxLayout()
         ctrl.setSpacing(6)
         self.dirEdit = QLineEdit(dir_row)
         self.dirEdit.setObjectName("appleInput")
         self.dirEdit.setFixedHeight(28)
         self.dirEdit.setPlaceholderText(settings.default_collected_dir())
+        self.dirEdit.setAccessibleName("聊天记录存储位置")
         ctrl.addWidget(self.dirEdit, 1)
         for text, cb in (
-            ("选择文件夹…", self._pick_collected_dir),
+            ("选择…", self._pick_collected_dir),
             ("恢复默认", lambda: self.dirEdit.setText(settings.default_collected_dir())),
-            ("打开", self.owner._open_collected_dir),
+            ("打开", self._open_selected_dir),
         ):
             b = QPushButton(text, dir_row)
             b.setObjectName("appleSecondaryBtn")
@@ -1035,91 +1144,53 @@ class SettingsWindow(QWidget):
             b.clicked.connect(cb)
             ctrl.addWidget(b)
         dl.addLayout(ctrl)
-        dir_group.add_row(dir_row)
-        lay.addWidget(dir_group)
-
-        # 下半部左右两列：左=当前会话开关组，右=实时 OCR 原文记录
-        mid = QHBoxLayout()
-        mid.setSpacing(12)
-
-        left_col = QVBoxLayout()
-        left_col.setSpacing(8)
-        cp = (12, 8, 12, 8)
-        heading = QHBoxLayout()
-        heading.setSpacing(4)
-        self.curChatLabel = _ChatHeading()
-        self.curChatLabel.setFixedHeight(24)
-        heading.addWidget(self.curChatLabel, 1)
-        self.correctNameButton = QPushButton("更正", page)
-        self.correctNameButton.setObjectName("correctName")
-        self.correctNameButton.setAccessibleName("更正当前会话名称")
-        self.correctNameButton.setToolTip("更正当前会话名称")
-        self.correctNameButton.setCursor(Qt.PointingHandCursor)
-        self.correctNameButton.setFixedSize(58, 24)
-        self.correctNameButton.setIconSize(QSize(12, 12))
-        self.correctNameButton.clicked.connect(lambda: self._correct_name(self._current_conversation()))
-        heading.addWidget(self.correctNameButton)
-        left_col.addLayout(heading)
-
-        sess_group = _GroupCard(page)
-        self.curSyncSwitch = self._new_toggle(sess_group)
-        self.curSyncSwitch.checkedChanged.connect(self._on_cur_sync_toggled)
-        sess_group.add_kv_row("同步聊天记录", self.curSyncSwitch, "按会话追加写入本地 JSONL 文件", padding=cp)
-
-        self.curReplySwitch = self._new_toggle(sess_group)
-        self.curReplySwitch.checkedChanged.connect(self._on_cur_reply_toggled)
-        sess_group.add_kv_row("启用伴聊建议", self.curReplySwitch, "关闭后隐藏建议，不调用模型", padding=cp)
-
-        self.debugSwitch = self._new_toggle(sess_group)
-        self.debugSwitch.checkedChanged.connect(self._debug_toggled)
-        sess_group.add_kv_row("OCR 调试窗口", self.debugSwitch, "实时可视化识别框", padding=cp)
-        left_col.addWidget(sess_group)
-
-        # 新对话默认策略（默认伴聊与同步均关闭，按需开启）
-        left_col.addWidget(self._make_lbl("新对话默认策略", "sectionLabel"))
-        def_group = _GroupCard(page)
-        self.defaultCompanionSwitch = self._new_toggle(def_group)
-        self.defaultCompanionSwitch.checkedChanged.connect(self._default_companion_toggled)
-        def_group.add_kv_row("新对话默认开启伴聊", self.defaultCompanionSwitch,
-                             "关闭时，可在挂耳单独开启伴聊", padding=cp)
-
-        self.defaultSyncSwitch = self._new_toggle(def_group)
-        self.defaultSyncSwitch.checkedChanged.connect(self._default_sync_toggled)
-        def_group.add_kv_row("新对话默认开启同步", self.defaultSyncSwitch,
-                             "关闭时，可在挂耳单独开启同步", padding=cp)
-        left_col.addWidget(def_group)
-
-        left_col.addWidget(self._make_lbl("会话名单", "sectionLabel"))
-        lists = _GroupCard(page)
-        self.syncListButton = _ChatListButton()
-        self.replyListButton = _ChatListButton()
-        for button in (self.syncListButton, self.replyListButton):
-            button.clicked.connect(lambda checked=False, b=button: self._open_chat_list(b))
-            lists.add_row(button, padding=(0, 0, 0, 0))
-        left_col.addWidget(lists)
-        left_col.addStretch(1)
-        mid.addLayout(left_col, 1)
-
-        right_col = QVBoxLayout()
-        right_col.setSpacing(8)
-        feed_heading = self._make_lbl("实时识别记录（OCR 原文）", "sectionLabel")
-        feed_heading.setFixedHeight(self.curChatLabel.height())
-        right_col.addWidget(feed_heading)
-        ocr_group = _GroupCard(page)
-        self.feed = QPlainTextEdit(ocr_group)
+        dir_group.add_row(dir_row, padding=(16, 12, 16, 12))
+        self.ocrButton = QPushButton("实时识别记录")
+        self.ocrButton.setObjectName("chatListButton")
+        self.ocrButton.setCursor(Qt.PointingHandCursor)
+        self.ocrButton.setCheckable(True)
+        self.ocrButton.setFixedHeight(44)
+        more = QHBoxLayout(self.ocrButton)
+        more.setContentsMargins(0, 0, 16, 0)
+        more.addStretch()
+        self.ocrArrow = self._make_lbl("展开  ⌄", "rowSub")
+        self.ocrArrow.setAttribute(Qt.WA_TransparentForMouseEvents)
+        more.addWidget(self.ocrArrow)
+        dir_group.add_row(self.ocrButton, padding=(0, 0, 0, 0))
+        self.ocrPanel = QWidget()
+        ocr = QVBoxLayout(self.ocrPanel)
+        ocr.setContentsMargins(16, 0, 16, 6)
+        ocr.setSpacing(4)
+        self.feed = QPlainTextEdit()
         self.feed.setObjectName("appleTextArea")
         self.feed.setReadOnly(True)
+        self.feed.setFixedHeight(180)
         self.feed.setMaximumBlockCount(_LOG_LINES)
-        self.feed.setPlaceholderText("OCR 识别到的当前会话聊天内容会显示在这里")
-        ocr_group.add_row(self.feed, padding=(8, 8, 8, 8))
-        right_col.addWidget(ocr_group, 1)
-        mid.addLayout(right_col, 1)
-
-        lay.addLayout(mid, 1)
+        self.feed.setPlaceholderText("识别到的会话原文会显示在这里。")
+        ocr.addWidget(self.feed)
+        debug = QHBoxLayout()
+        debug.addWidget(self._make_lbl("显示 OCR 调试窗口", "rowTitle"), 1)
+        self.debugSwitch = self._new_toggle()
+        self.debugSwitch.setAccessibleName("显示 OCR 调试窗口")
+        self.debugSwitch.checkedChanged.connect(self._debug_toggled)
+        debug.addWidget(self.debugSwitch)
+        ocr.addLayout(debug)
+        self.ocrPanel.hide()
+        dir_group._lay.addWidget(self.ocrPanel)
+        self.ocrButton.toggled.connect(self._expand_ocr)
+        lay.addWidget(dir_group)
+        lay.addStretch()
         self.syncPages = QStackedWidget()
-        self.syncPages.addWidget(page)
+        self.syncScroll = self._scroll(page)
+        self.syncPages.addWidget(self.syncScroll)
         self.syncPages.addWidget(self._build_chat_list())
         self.stack.addWidget(self.syncPages)
+
+    def _expand_ocr(self, on):
+        self.ocrPanel.setVisible(on)
+        self.ocrArrow.setText("收起  ⌃" if on else "展开  ⌄")
+        if on:
+            QTimer.singleShot(0, lambda: self.syncScroll.ensureWidgetVisible(self.ocrPanel, 0, 4))
 
     def _build_chat_list(self):
         self._active_list: _ChatListButton | None = None
@@ -1205,8 +1276,11 @@ class SettingsWindow(QWidget):
         self.contentFrame.setFocus()
 
     def keyPressEvent(self, event):
-        if self._active_list and event.key() == Qt.Key_Escape:
-            self._close_chat_list()
+        if event.key() == Qt.Key_Escape:
+            if self._active_list:
+                self._close_chat_list()
+            else:
+                self.close()
             return
         super().keyPressEvent(event)
 
@@ -1262,27 +1336,30 @@ class SettingsWindow(QWidget):
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(8)
 
-        cp = (14, 6, 14, 6)
+        cp = (16, 6, 16, 6)
+        lay.setSpacing(12)
+        lay.addWidget(self._make_lbl("对话与口吻", "sectionLabel"))
         g1 = _GroupCard(page)
         # 关系背景
         rel_wrap = QWidget(g1)
         rl = QHBoxLayout(rel_wrap)
         rl.setContentsMargins(0, 0, 0, 0)
         rl.setSpacing(8)
-        self.relationshipBox = QComboBox(rel_wrap)
+        self.relationshipBox = _ChoiceBox(rel_wrap)
+        self.relationshipBox.setAccessibleName("默认对话关系")
         self.relationshipBox.setObjectName("appleCombo")
-        self.relationshipBox.setFixedSize(112, 26)
+        self.relationshipBox.setFixedWidth(124)
         self.relationshipBox.addItems([T(name) for name, _ in _RELATIONSHIPS])
         self.relEdit = QLineEdit(rel_wrap)
         self.relEdit.setObjectName("appleInput")
-        self.relEdit.setFixedSize(140, 26)
+        self.relEdit.setFixedSize(132, 30)
         self.relEdit.setPlaceholderText("如：群友 / 客户")
         self.relationshipBox.currentIndexChanged.connect(
             lambda idx: self.relEdit.setVisible(_RELATIONSHIPS[idx][1] is None)
         )
         rl.addWidget(self.relationshipBox)
         rl.addWidget(self.relEdit)
-        g1.add_kv_row("默认对话关系", rel_wrap, "未单独设定时的默认关系；可在挂耳按对话 1 秒切换并记住", padding=cp)
+        g1.add_kv_row("默认对话关系", rel_wrap, "可在挂耳为单个会话更改关系。", padding=cp)
 
         # 说话风格（样本不足提示直接显示为副标题，不额外占用一行高度）
         style_row = QWidget(g1)
@@ -1293,26 +1370,54 @@ class SettingsWindow(QWidget):
         s_left.setContentsMargins(0, 0, 0, 0)
         s_left.setSpacing(1)
         s_left.addWidget(self._make_lbl("个人说话风格", "rowTitle"))
-        self.styleSubLabel = self._make_lbl("叠加在实时学习的口吻画像之上", "rowSub")
+        self.styleSubLabel = self._make_lbl("补充希望保留的表达习惯。", "rowSub")
         self.styleSubLabel.setWordWrap(True)
         s_left.addWidget(self.styleSubLabel)
-        self.sampleNudge = self._make_lbl("样本不足 2 条，建议补一句说话风格更像本人", "warnHint")
+        self.sampleNudge = self._make_lbl("样本较少，可以先描述你的语气。", "warnHint")
+        self.sampleNudge.setWordWrap(True)
         self.sampleNudge.hide()
         s_left.addWidget(self.sampleNudge)
         srl.addLayout(s_left, 1)
         self.styleEdit = QLineEdit(style_row)
         self.styleEdit.setObjectName("appleInput")
-        self.styleEdit.setFixedSize(260, 26)
-        self.styleEdit.setPlaceholderText("例如：话少、不用句号、直说重点")
+        self.styleEdit.setFixedSize(224, 30)
+        self.styleEdit.setAccessibleName("个人说话风格")
+        self.styleEdit.setPlaceholderText("例如，直说重点，少用句号")
         srl.addWidget(self.styleEdit, 0, Qt.AlignVCenter)
         g1.add_row(style_row, padding=cp)
 
-        # 参考上下文条数
+        # 参考消息数
         self.contextBox = QSpinBox(g1)
         self.contextBox.setObjectName("appleSpin")
         self.contextBox.setRange(3, 30)
-        self.contextBox.setFixedSize(76, 26)
-        g1.add_kv_row("参考上下文条数", self.contextBox, "3–30 条，群聊建议 15 条", padding=cp)
+        self.contextBox.setFixedSize(60, 30)
+        self.contextBox.setButtonSymbols(QSpinBox.NoButtons)
+        self.contextBox.setAccessibleName("参考消息数")
+        self.contextBox.setAlignment(Qt.AlignCenter)
+        self.contextBox.setSuffix(" 条")
+        count = QFrame()
+        count.setObjectName("stepper")
+        count_row = QHBoxLayout(count)
+        count_row.setContentsMargins(1, 1, 1, 1)
+        count_row.setSpacing(0)
+        less = self._button("−", self.contextBox.stepDown)
+        more = self._button("＋", self.contextBox.stepUp)
+        for button, label in ((less, "减少参考消息"), (more, "增加参考消息")):
+            button.setObjectName("stepButton")
+            button.setAccessibleName(label)
+            button.setFixedSize(32, 30)
+            button.setAutoRepeat(True)
+        count_row.addWidget(less)
+        for item in (self.contextBox, more):
+            bar = QFrame()
+            bar.setObjectName("appleHairline")
+            bar.setFixedSize(1, 17)
+            count_row.addWidget(bar, 0, Qt.AlignCenter)
+            count_row.addWidget(item)
+        self.contextBox.valueChanged.connect(lambda n: less.setEnabled(n > self.contextBox.minimum()))
+        self.contextBox.valueChanged.connect(lambda n: more.setEnabled(n < self.contextBox.maximum()))
+        less.setEnabled(False)
+        g1.add_kv_row("参考消息数", count, "3–30 条，群聊建议 15 条", padding=cp)
 
         # 实时口吻学习（将学习统计合并在副标题里，省去额外一行）
         p_row = QWidget(g1)
@@ -1327,12 +1432,13 @@ class SettingsWindow(QWidget):
         self.personaStatusLabel.setWordWrap(True)
         p_left.addWidget(self.personaStatusLabel)
         prl.addLayout(p_left, 1)
-        clear_btn = QPushButton("清空学习", p_row)
+        clear_btn = QPushButton("清空记录…", p_row)
         clear_btn.setObjectName("appleSecondaryBtn")
-        clear_btn.setFixedHeight(24)
+        clear_btn.setFixedHeight(30)
         clear_btn.setCursor(Qt.PointingHandCursor)
         clear_btn.clicked.connect(self._clear_persona)
         self.personaSwitch = self._new_toggle(p_row)
+        self.personaSwitch.setAccessibleName("实时口吻学习")
         self.personaSwitch.checkedChanged.connect(self._persona_toggled)
         prl.addWidget(clear_btn, 0, Qt.AlignVCenter)
         prl.addWidget(self.personaSwitch, 0, Qt.AlignVCenter)
@@ -1340,15 +1446,15 @@ class SettingsWindow(QWidget):
         lay.addWidget(g1)
 
         # 组 2：群聊防噪策略
-        lay.addWidget(self._make_lbl("群聊策略", "sectionLabel"))
+        lay.addWidget(self._make_lbl("群聊", "sectionLabel"))
         g2 = _GroupCard(page)
         self.noiseSwitch = self._new_toggle(g2)
         self.noiseSwitch.checkedChanged.connect(self._noise_toggled)
-        g2.add_kv_row("群聊噪点过滤", self.noiseSwitch, "纯表情/单字/笑声不冲掉合理建议（仍照常落盘同步）", padding=cp)
+        g2.add_kv_row("过滤无关消息", self.noiseSwitch, "表情、单字和笑声仍会同步，但不会替换当前建议。", padding=cp)
 
         self.protectSwitch = self._new_toggle(g2)
         self.protectSwitch.checkedChanged.connect(self._protect_toggled)
-        g2.add_kv_row("待发建议保护", self.protectSwitch, "已有建议展示时，新消息仅显示刷新按钮不强行覆盖", padding=cp)
+        g2.add_kv_row("保留待发建议", self.protectSwitch, "收到新消息后，手动刷新才会替换当前建议。", padding=cp)
 
         t_wrap = QWidget(g2)
         tl = QHBoxLayout(t_wrap)
@@ -1356,20 +1462,24 @@ class SettingsWindow(QWidget):
         tl.setSpacing(10)
         self.atCheck = QCheckBox("填入带 @", t_wrap)
         self.atCheck.setObjectName("appleCheck")
-        self.atCheck.setChecked(True)
+        self.atCheck.toggled.connect(self._at_prefix_toggled)
+        self.atCheck.setCursor(Qt.PointingHandCursor)
         self.targetSwitch = self._new_toggle(t_wrap)
         self.targetSwitch.checkedChanged.connect(self._target_toggled)
         tl.addWidget(self.atCheck)
         tl.addWidget(self.targetSwitch)
-        g2.add_kv_row("群聊指定回复对象", t_wrap, "右键侧耳可切换针对特定群友回复", padding=cp)
+        g2.add_kv_row("群聊指定回复对象", t_wrap, "右键点击挂耳选择要回复的群友。", padding=cp)
 
-        self.momentsVisionSwitch = self._new_toggle(g2)
-        self.momentsVisionSwitch.checkedChanged.connect(self._moments_vision_toggled)
-        g2.add_kv_row("朋友圈评论看图", self.momentsVisionSwitch,
-                      "点开微信朋友圈评论框自动给建议；开启支持看图+读文，关闭仅用离线 OCR 文字", padding=cp)
         lay.addWidget(g2)
+        lay.addWidget(self._make_lbl("朋友圈", "sectionLabel"))
+        moments = _GroupCard(page)
+        self.momentsVisionSwitch = self._new_toggle(moments)
+        self.momentsVisionSwitch.checkedChanged.connect(self._moments_vision_toggled)
+        moments.add_kv_row("评论参考配图", self.momentsVisionSwitch, "根据所选模型使用配图。")
+        self.visionNote = moments.findChild(QLabel, "rowSub")
+        lay.addWidget(moments)
         lay.addStretch(1)
-        self.stack.addWidget(page)
+        self.stack.addWidget(self._scroll(page))
 
     # ---------- Tab 2: 模型与 Agent ----------
     def _build_tab_models(self):
@@ -1388,159 +1498,167 @@ class SettingsWindow(QWidget):
         self._cli_sig.test_done.connect(self._on_cli_test_done)
         self._cli_selected = settings.cli_agent() or "codex"
         self._cli_statuses: dict[str, dict] = {}
-        self._cli_cards: dict[str, _AgentTagCard] = {}
         self._conn_mode = settings.connection_mode()
-
-        # ===== 大组 1：起草 · 语言模型（外层大框内分 CLI 与 API Key 二选一两组） =====
-        lay.addWidget(self._make_lbl("起草 · 语言模型", "sectionLabel"))
+        self._testing = None
+        self._tested_model = None
+        self._installing = None
+        self._cli_models = {}
+        self._status_refresh = False
+        lay.setSpacing(12)
+        lay.addWidget(self._make_lbl("起草回复", "sectionLabel"))
         self.engineOuterGroup = QFrame(page)
-        self.engineOuterGroup.setObjectName("engineOuterGroup")
+        self.engineOuterGroup.setObjectName("appleGroup")
         eg = QVBoxLayout(self.engineOuterGroup)
-        eg.setContentsMargins(7, 6, 7, 6)
-        eg.setSpacing(5)
+        eg.setContentsMargins(16, 8, 16, 6)
+        eg.setSpacing(0)
 
-        # ---- 子组 1A：CLI Agent（免 API Key） ----
-        self.cliAccCard = QFrame(self.engineOuterGroup)
-        self.cliAccCard.setObjectName("accCardActive")
-        cl_v = QVBoxLayout(self.cliAccCard)
-        cl_v.setContentsMargins(0, 0, 0, 0)
-        cl_v.setSpacing(0)
+        top = QHBoxLayout()
+        top.addWidget(self._make_lbl("连接方式", "rowTitle"))
+        top.addStretch()
+        self.modeGroup = QButtonGroup(self)
+        track = QFrame()
+        track.setObjectName("appleSegTrack")
+        switches = QHBoxLayout(track)
+        switches.setContentsMargins(3, 3, 3, 3)
+        switches.setSpacing(2)
+        for idx, (label, key) in enumerate((("CLI Agent", "cli"), ("API Key 直连", "api"))):
+            button = QPushButton(label)
+            button.setObjectName("appleSegBtn")
+            button.setFixedSize(100, 28)
+            button.setCheckable(True)
+            button.setCursor(Qt.PointingHandCursor)
+            button.clicked.connect(lambda _, mode=key: self._switch_conn_mode(mode, user_action=True))
+            self.modeGroup.addButton(button, idx)
+            switches.addWidget(button)
+        top.addWidget(track)
+        eg.addLayout(top)
+        eg.addSpacing(9)
+        eg.addWidget(self._separator())
 
-        cli_hdr = _ClickableHeader(self.cliAccCard)
-        cli_hdr.clicked.connect(lambda: self._switch_conn_mode("cli", user_action=True))
-        ch = QHBoxLayout(cli_hdr)
-        ch.setContentsMargins(12, 7, 12, 7)
-        ch.setSpacing(9)
-        self.cliRadioDot = _RadioDot(cli_hdr)
-        ch.addWidget(self.cliRadioDot)
-        ch.addWidget(self._make_lbl("CLI Agent（免 API Key）", "accTitle"))
-        self.cliSummaryLbl = self._make_lbl("Codex CLI · OpenAI", "rowSub")
-        ch.addWidget(self.cliSummaryLbl, 1)
-        self.cliBadgeLbl = self._make_lbl("● 运行中", "liveChip")
-        ch.addWidget(self.cliBadgeLbl)
-        cl_v.addWidget(cli_hdr)
-
-        self.cliAccBody = QWidget(self.cliAccCard)
+        self.cliAccBody = QWidget(self.engineOuterGroup)
         cb = QVBoxLayout(self.cliAccBody)
-        cb.setContentsMargins(12, 2, 12, 8)
-        cb.setSpacing(6)
-
-        sep1 = QFrame(self.cliAccBody)
-        sep1.setObjectName("appleHairline")
-        sep1.setFixedHeight(1)
-        cb.addWidget(sep1)
-
-        grid = QGridLayout()
-        grid.setContentsMargins(0, 2, 0, 0)
-        grid.setHorizontalSpacing(7)
-        grid.setVerticalSpacing(7)
-        for idx, (aid, spec) in enumerate(cli_agents.CLI_AGENTS.items()):
-            btn = _AgentTagCard(spec.name, spec.vendor, self.cliAccBody)
-            btn.clicked.connect(lambda _=False, a=aid: self._select_cli_agent(a))
-            self._cli_cards[aid] = btn
-            grid.addWidget(btn, idx // 3, idx % 3)
-        cb.addLayout(grid)
-
-        arow = QHBoxLayout()
-        arow.setSpacing(6)
-        auto_btn = QPushButton("自动检测并连接", self.cliAccBody)
-        auto_btn.setObjectName("applePrimaryBtn")
-        auto_btn.setFixedHeight(25)
-        auto_btn.setCursor(Qt.PointingHandCursor)
-        auto_btn.clicked.connect(self._auto_detect_and_link_cli)
-        arow.addWidget(auto_btn)
-
-        self.cliInstallBtn = QPushButton("一键安装", self.cliAccBody)
-        self.cliInstallBtn.setObjectName("appleSecondaryBtn")
-        self.cliInstallBtn.setFixedHeight(25)
-        self.cliInstallBtn.setCursor(Qt.PointingHandCursor)
-        self.cliInstallBtn.clicked.connect(self._install_selected_cli)
-        arow.addWidget(self.cliInstallBtn)
-
-        self.cliLoginBtn = QPushButton("打开终端登录", self.cliAccBody)
-        self.cliLoginBtn.setObjectName("appleSecondaryBtn")
-        self.cliLoginBtn.setFixedHeight(25)
-        self.cliLoginBtn.setCursor(Qt.PointingHandCursor)
-        self.cliLoginBtn.clicked.connect(self._login_selected_cli)
-        arow.addWidget(self.cliLoginBtn)
-
-        self.cliTestBtn = QPushButton("测试连接", self.cliAccBody)
-        self.cliTestBtn.setObjectName("appleSecondaryBtn")
-        self.cliTestBtn.setFixedHeight(25)
-        self.cliTestBtn.setCursor(Qt.PointingHandCursor)
-        self.cliTestBtn.clicked.connect(self._test_selected_cli)
-        arow.addWidget(self.cliTestBtn)
-
-        self.cliModelEdit = QLineEdit(self.cliAccBody)
-        self.cliModelEdit.setObjectName("appleInput")
-        self.cliModelEdit.setFixedHeight(25)
-        self.cliModelEdit.setPlaceholderText("默认模型")
-        self.cliModelEdit.setToolTip("输入模型名称可覆盖 CLI 的默认模型")
-        arow.addWidget(self.cliModelEdit, 1)
-        cb.addLayout(arow)
-
-        self.cliStatusLabel = self._make_lbl("点击「自动检测并连接」自动发现本机已登录 Agent。", "rowSub")
+        cb.setContentsMargins(0, 0, 0, 0)
+        cb.setSpacing(0)
+        selector = QHBoxLayout()
+        selector.setContentsMargins(0, 11, 0, 8)
+        selector.setSpacing(8)
+        selector.addWidget(self._make_lbl("CLI 工具", "rowTitle"))
+        self.cliBadgeLbl = self._make_lbl("检测中", "idleChip")
+        self.cliBadgeLbl.setFixedHeight(22)
+        selector.addWidget(self.cliBadgeLbl)
+        selector.addStretch()
+        self.agentBox = _ChoiceBox(self.cliAccBody)
+        self.agentBox.setAccessibleName("选择 CLI 工具")
+        self.agentBox.setMinimumWidth(206)
+        self.agentBox.setMaxVisibleItems(10)
+        self.agentBox.setItemDelegate(_AgentMenuItem(self))
+        self.agentBox.view().setMinimumWidth(304)
+        for aid, spec in cli_agents.CLI_AGENTS.items():
+            self.agentBox.addItem(spec.name, aid)
+        self.agentBox.activated.connect(lambda idx: self._select_cli_agent(self.agentBox.itemData(idx)))
+        selector.addWidget(self.agentBox)
+        cb.addLayout(selector)
+        self.cliStatusLabel = self._make_lbl("", "rowSub")
+        self.cliStatusLabel.setTextFormat(Qt.PlainText)
         self.cliStatusLabel.setWordWrap(True)
+        self.cliStatusLabel.setContentsMargins(0, 2, 0, 4)
+        self.cliStatusLabel.hide()
         cb.addWidget(self.cliStatusLabel)
 
-        cl_v.addWidget(self.cliAccBody)
-        eg.addWidget(self.cliAccCard)
+        actions = QHBoxLayout()
+        actions.setSpacing(8)
+        actions.setContentsMargins(0, 0, 0, 12)
+        self.autoButton = self._button("检测并连接", self._auto_detect_and_link_cli)
+        self.autoButton.setObjectName("keyLink")
+        actions.addWidget(self.autoButton)
+        actions.addStretch()
+        self.cliInstallBtn = self._button("安装", self._install_selected_cli, primary=True)
+        self.cliLoginBtn = self._button("终端登录", self._login_selected_cli)
+        self.cliTestBtn = self._button("测试连接", self._test_selected_cli)
+        self.cliTestBtn.setToolTip("发送一条固定测试消息，可能消耗额度。测试成功后启用该工具。")
+        for b in (self.cliInstallBtn, self.cliLoginBtn, self.cliTestBtn):
+            actions.addWidget(b)
+        cb.addLayout(actions)
+        cb.addWidget(self._separator())
+        model_row = QHBoxLayout()
+        model_row.setContentsMargins(0, 10, 0, 10)
+        model_row.addWidget(self._make_lbl("起草模型", "rowTitle"))
+        model_row.addStretch()
+        self.cliModelEdit = QLineEdit()
+        self.cliModelEdit.setObjectName("appleInput")
+        self.cliModelEdit.setFixedSize(206, 30)
+        self.cliModelEdit.setAccessibleName("CLI 起草模型")
+        self.cliModelEdit.setPlaceholderText("使用 CLI 默认模型")
+        self.cliModelEdit.setToolTip("留空使用当前 CLI 的默认模型")
+        model_row.addWidget(self.cliModelEdit)
+        cb.addLayout(model_row)
 
-        # ---- 子组 1B：API Key 直连 ----
-        self.apiAccCard = QFrame(self.engineOuterGroup)
-        self.apiAccCard.setObjectName("accCardIdle")
-        ap_v = QVBoxLayout(self.apiAccCard)
-        ap_v.setContentsMargins(0, 0, 0, 0)
-        ap_v.setSpacing(0)
+        self.codexSpeedRow = QWidget(self.cliAccBody)
+        speed = QVBoxLayout(self.codexSpeedRow)
+        speed.setSpacing(0)
+        speed.setContentsMargins(0, 0, 0, 0)
+        speed.addWidget(self._separator())
+        speed_row = QHBoxLayout()
+        speed_row.setContentsMargins(0, 10, 0, 10)
+        speed_row.setSpacing(8)
+        speed.addLayout(speed_row)
+        copy = QVBoxLayout()
+        copy.setSpacing(2)
+        copy.addWidget(self._make_lbl("Codex 速度", "rowTitle"))
+        self.codexSpeedHint = self._make_lbl("", "rowSub")
+        self.codexSpeedHint.setWordWrap(True)
+        copy.addWidget(self.codexSpeedHint)
+        speed_row.addLayout(copy, 1)
+        track = QFrame(self.codexSpeedRow)
+        track.setObjectName("appleSegTrack")
+        segments = QHBoxLayout(track)
+        segments.setContentsMargins(3, 3, 3, 3)
+        segments.setSpacing(2)
+        self.codexSpeeds = QButtonGroup(track)
+        self.codexSpeedButtons = {}
+        for label, speed, tip in (
+            ("标准", "standard", "伴聊使用标准速度，不影响 Codex 的全局设置"),
+            ("Fast", "fast", "仅在伴聊中请求 Fast，需要模型支持，可能消耗更多额度"),
+        ):
+            btn = QPushButton(label, track)
+            btn.setObjectName("appleSegBtn")
+            btn.setToolTip(tip)
+            btn.setAccessibleName("Codex 速度 · " + label)
+            btn.setCheckable(True)
+            btn.setFixedSize(76, 28)
+            btn.setCursor(Qt.PointingHandCursor)
+            btn.clicked.connect(lambda _=False, value=speed: self._codex_speed_changed(value))
+            self.codexSpeeds.addButton(btn)
+            self.codexSpeedButtons[speed] = btn
+            segments.addWidget(btn)
+        speed_row.addWidget(track)
+        cb.addWidget(self.codexSpeedRow)
 
-        api_hdr = _ClickableHeader(self.apiAccCard)
-        api_hdr.clicked.connect(lambda: self._switch_conn_mode("api", user_action=True))
-        ah = QHBoxLayout(api_hdr)
-        ah.setContentsMargins(12, 7, 12, 7)
-        ah.setSpacing(9)
-        self.apiRadioDot = _RadioDot(api_hdr)
-        ah.addWidget(self.apiRadioDot)
-        ah.addWidget(self._make_lbl("API Key 直连", "accTitle"))
-        self.apiSummaryLbl = self._make_lbl("", "rowSub")
-        ah.addWidget(self.apiSummaryLbl, 1)
-        self.apiBadgeLbl = self._make_lbl("未启用", "idleChip")
-        ah.addWidget(self.apiBadgeLbl)
-        ap_v.addWidget(api_hdr)
-
-        self.apiAccBody = QWidget(self.apiAccCard)
+        eg.addWidget(self.cliAccBody)
+        self.apiAccBody = QWidget(self.engineOuterGroup)
         ab = QVBoxLayout(self.apiAccBody)
-        ab.setContentsMargins(12, 2, 12, 11)
+        ab.setContentsMargins(0, 8, 0, 10)
         ab.setSpacing(8)
-
-        sep2 = QFrame(self.apiAccBody)
-        sep2.setObjectName("appleHairline")
-        sep2.setFixedHeight(1)
-        ab.addWidget(sep2)
-
+        self.apiBadgeLbl = self._make_lbl("未启用", "idleChip")
+        self.apiBadgeLbl.setFixedHeight(22)
         self.draft = self._model_row_group(ab, "draft", providers.DRAFT_PROVIDERS)
-
-        ap_v.addWidget(self.apiAccBody)
-        eg.addWidget(self.apiAccCard)
-
-        # ---- 大框内共享区：深度思考模式（CLI 与 API Key 均生效，置于两卡之外、大框之内） ----
+        eg.addWidget(self.apiAccBody)
+        eg.addWidget(self._separator())
         self.sharedThinkCard = QFrame(self.engineOuterGroup)
         self.sharedThinkCard.setObjectName("sharedThinkCard")
         st_row = QHBoxLayout(self.sharedThinkCard)
-        st_row.setContentsMargins(12, 6, 12, 6)
+        st_row.setContentsMargins(0, 6, 0, 0)
         st_row.setSpacing(10)
         stl = QVBoxLayout()
         stl.setContentsMargins(0, 0, 0, 0)
         stl.setSpacing(2)
-        st_hdr = QHBoxLayout()
-        st_hdr.setContentsMargins(0, 0, 0, 0)
-        st_hdr.setSpacing(6)
-        st_hdr.addWidget(self._make_lbl("深度思考模式", "rowTitle"))
-        st_hdr.addWidget(self._make_lbl("CLI + API 通用", "accentChip"))
-        st_hdr.addStretch(1)
-        stl.addLayout(st_hdr)
-        stl.addWidget(self._make_lbl("开启后，支持推理的模型会花更多时间思考。", "rowSub"))
+        stl.addWidget(self._make_lbl("深度思考", "rowTitle"))
+        self.thinkingHint = self._make_lbl("支持推理的模型会花更多时间思考。", "rowSub")
+        self.thinkingHint.setWordWrap(True)
+        stl.addWidget(self.thinkingHint)
         st_row.addLayout(stl, 1)
         self.thinkingSwitch = self._new_toggle(self.sharedThinkCard)
+        self.thinkingSwitch.setAccessibleName("深度思考")
         self.thinkingSwitch.checkedChanged.connect(self._thinking_toggled)
         st_row.addWidget(self.thinkingSwitch, 0, Qt.AlignVCenter)
         eg.addWidget(self.sharedThinkCard)
@@ -1548,7 +1666,7 @@ class SettingsWindow(QWidget):
         lay.addWidget(self.engineOuterGroup)
 
         # ===== 大组 2（并列独立）：判断 · Jev（可选） =====
-        lay.addWidget(self._make_lbl("判断 · Jev（可选）", "sectionLabel"))
+        lay.addWidget(self._make_lbl("判断与排序", "sectionLabel"))
         self.jevOuterCard = _GroupCard(page)
 
         jev_head_w = QWidget(self.jevOuterCard)
@@ -1561,21 +1679,25 @@ class SettingsWindow(QWidget):
         j_title_row = QHBoxLayout()
         j_title_row.setContentsMargins(0, 0, 0, 0)
         j_title_row.setSpacing(7)
-        j_title_row.addWidget(self._make_lbl("启用判断 · Jev 情感裁判与排序", "rowTitle"))
+        j_title_row.addWidget(self._make_lbl("Jev 情绪分析", "rowTitle"))
         self.jevStateChip = self._make_lbl("已关闭", "idleChip")
+        self.jevStateChip.setFixedHeight(22)
         j_title_row.addWidget(self.jevStateChip)
         j_title_row.addStretch(1)
         jl.addLayout(j_title_row)
-        jl.addWidget(self._make_lbl("分析单聊情绪并为建议排序。需单独配置密钥，服务商可能收费。", "rowSub"))
+        detail = self._make_lbl("按单聊情绪为建议排序。需单独配置密钥，服务商可能收费。", "rowSub")
+        detail.setWordWrap(True)
+        jl.addWidget(detail)
         jh.addLayout(jl, 1)
         self.jevEnableSwitch = self._new_toggle(jev_head_w)
+        self.jevEnableSwitch.setAccessibleName("Jev 情绪分析")
         self.jevEnableSwitch.checkedChanged.connect(self._on_jev_enable_toggled)
         jh.addWidget(self.jevEnableSwitch, 0, Qt.AlignVCenter)
-        self.jevOuterCard.add_row(jev_head_w, padding=(14, 8, 14, 8))
+        self.jevOuterCard.add_row(jev_head_w, padding=(16, 7, 16, 7))
 
         self.jevDetailWrap = QWidget(self.jevOuterCard)
         jdl = QVBoxLayout(self.jevDetailWrap)
-        jdl.setContentsMargins(14, 2, 14, 9)
+        jdl.setContentsMargins(16, 0, 16, 12)
         jdl.setSpacing(6)
         jsep = QFrame(self.jevDetailWrap)
         jsep.setObjectName("appleHairline")
@@ -1587,15 +1709,14 @@ class SettingsWindow(QWidget):
 
         lay.addWidget(self.jevOuterCard)
         lay.addStretch(1)
-        # 小窗口或多行错误提示占用更多高度时，保留完整表单和底部保存按钮。
-        scroll = QScrollArea()
-        scroll.setFrameShape(QFrame.NoFrame)
-        scroll.setWidgetResizable(True)
-        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        scroll.setWidget(page)
-        scroll.viewport().setAutoFillBackground(False)
-        page.setAutoFillBackground(False)
-        self.stack.addWidget(scroll)
+        self.stack.addWidget(self._scroll(page))
+
+    @staticmethod
+    def _separator():
+        line = QFrame()
+        line.setObjectName("appleHairline")
+        line.setFixedHeight(1)
+        return line
 
     # ---------- Tab 3: 外观与更新 ----------
     def _build_tab_system(self):
@@ -1620,7 +1741,8 @@ class SettingsWindow(QWidget):
         self.updateCard.hide()
         lay.addWidget(self.updateCard)
 
-        # 外观可视化三选一卡片组（浅色 / 深色 / 跟随聊天窗，三列等宽对称填满，零左侧空洞）
+        # 外观预览
+        lay.addWidget(self._make_lbl("主题", "sectionLabel"))
         g_app = _GroupCard(page)
         app_wrap = QWidget(g_app)
         aw = QVBoxLayout(app_wrap)
@@ -1629,7 +1751,7 @@ class SettingsWindow(QWidget):
 
         app_hdr = QHBoxLayout()
         app_hdr.setContentsMargins(0, 0, 0, 0)
-        app_hdr.addWidget(self._make_lbl("主题外观", "rowTitle"))
+        app_hdr.addWidget(self._make_lbl("外观模式", "rowTitle"))
         app_hdr.addStretch(1)
         self.appearHintLbl = self._make_lbl("实时识别当前聊天窗底色，自动切换浅色或深色", "rowSub")
         app_hdr.addWidget(self.appearHintLbl)
@@ -1652,23 +1774,24 @@ class SettingsWindow(QWidget):
 
         self.glowSwitch = self._new_toggle(g_app)
         self.glowSwitch.checkedChanged.connect(self._glow_toggled)
-        g_app.add_kv_row("窗口蓝紫微光细框", self.glowSwitch, "Win11 隐藏系统粗黄框，贴合聊天窗口绘制 1.5px 无缝渐变外框")
+        g_app.add_kv_row("窗口微光边框", self.glowSwitch, "为聊天窗口和挂耳显示蓝紫色细边框。")
         lay.addWidget(g_app)
 
         # 更新源
+        lay.addWidget(self._make_lbl("软件更新", "sectionLabel"))
         g_sys = _GroupCard(page)
         self.updateSwitch = self._new_toggle(g_sys)
         self.updateSwitch.checkedChanged.connect(self._update_toggled)
-        g_sys.add_kv_row("启动时检查更新", self.updateSwitch, "有新版仅在设置图标右上角亮小红点")
+        g_sys.add_kv_row("启动时检查更新", self.updateSwitch, "有新版本时，设置图标会显示红点。")
 
         self.repoEdit = QLineEdit(g_sys)
         self.repoEdit.setObjectName("appleInput")
-        self.repoEdit.setFixedSize(250, 26)
-        self.repoEdit.setPlaceholderText("owner/repo（留空不检查）")
-        g_sys.add_kv_row("更新仓库（GitHub）", self.repoEdit, "开源可改为你自己的仓库地址")
+        self.repoEdit.setFixedSize(232, 30)
+        self.repoEdit.setPlaceholderText("所有者/仓库名")
+        g_sys.add_kv_row("更新来源", self.repoEdit, "从此 GitHub 仓库检查新版本。")
         lay.addWidget(g_sys)
         lay.addStretch(1)
-        self.stack.addWidget(page)
+        self.stack.addWidget(self._scroll(page))
 
     @staticmethod
     def _make_lbl(text: str, obj_name: str) -> QLabel:
@@ -1677,67 +1800,47 @@ class SettingsWindow(QWidget):
         return lbl
 
     def _model_row_group(self, box, kind, table):
-        """紧凑三栏横排模型配置表单（来源 | 密钥 | 模型 + 获取），自定义来源自动显隐 Base URL。"""
-        group = SimpleNamespace(
-            kind=kind, table=table, ids=list(table), revision=0,
-        )
+        group = SimpleNamespace(kind=kind, table=table, ids=list(table), revision=0)
         grid = QGridLayout()
         grid.setContentsMargins(0, 2, 0, 0)
         grid.setHorizontalSpacing(8)
-        grid.setVerticalSpacing(4)
-        grid.setColumnStretch(0, 8)
-        grid.setColumnStretch(1, 10)
-        grid.setColumnStretch(2, 17)
-
-        grid.addWidget(self._make_lbl("来源", "rowSub"), 0, 0)
-        key_hdr = QHBoxLayout()
-        key_hdr.setContentsMargins(0, 0, 0, 0)
-        key_hdr.addWidget(self._make_lbl("API 密钥", "rowSub"))
-        key_hdr.addStretch(1)
-        if kind == "jev":
-            group.createKey = QPushButton("创建密钥 ↗")
-            group.createKey.setObjectName("keyLink")
-            group.createKey.setCursor(Qt.PointingHandCursor)
-            group.createKey.clicked.connect(self._open_jev_keys)
-            key_hdr.addWidget(group.createKey)
-        else:
-            group.keyState = self._make_lbl("", "rowSub")
-            key_hdr.addWidget(group.keyState)
-        grid.addLayout(key_hdr, 0, 1)
-        grid.addWidget(self._make_lbl("模型", "rowSub"), 0, 2)
-
-        group.providerBox = QComboBox()
-        group.providerBox.setObjectName("appleCombo")
+        grid.setVerticalSpacing(10)
+        grid.setColumnStretch(1, 1)
+        grid.addWidget(self._make_lbl("服务商", "rowTitle"), 0, 0)
+        group.providerBox = _ChoiceBox()
+        group.providerBox.setAccessibleName("服务商")
         group.providerBox.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
-        group.providerBox.setMinimumWidth(128)
-        group.providerBox.setFixedHeight(26)
         group.providerBox.addItems([table[i].name for i in group.ids])
-        grid.addWidget(group.providerBox, 1, 0)
+        if kind == "draft":
+            grid.addWidget(group.providerBox, 0, 1, 1, 2)
+            grid.addWidget(self.apiBadgeLbl, 0, 3)
+        else:
+            grid.addWidget(group.providerBox, 0, 1, 1, 3)
 
+        grid.addWidget(self._make_lbl("API 密钥", "rowTitle"), 1, 0)
         group.keyEdit = QLineEdit()
         group.keyEdit.setObjectName("appleInput")
+        group.keyEdit.setAccessibleName("判断密钥" if kind == "jev" else "起草密钥")
         group.keyEdit.setEchoMode(QLineEdit.Password)
-        group.keyEdit.setFixedHeight(26)
+        group.keyEdit.setFixedHeight(30)
         group.keyEdit.returnPressed.connect(self._save)
-        grid.addWidget(group.keyEdit, 1, 1)
-
-        mrow = QHBoxLayout()
-        mrow.setContentsMargins(0, 0, 0, 0)
-        mrow.setSpacing(5)
-        group.modelBox = QComboBox()
-        group.modelBox.setObjectName("appleCombo")
+        grid.addWidget(group.keyEdit, 1, 1, 1, 2)
+        if kind == "jev":
+            group.createKey = self._button("创建密钥 ↗", self._open_jev_keys)
+            group.createKey.setObjectName("keyLink")
+            grid.addWidget(group.createKey, 1, 3)
+        else:
+            group.keyState = self._make_lbl("", "rowSub")
+            grid.addWidget(group.keyState, 1, 3, Qt.AlignCenter)
+        grid.addWidget(self._make_lbl("模型", "rowTitle"), 2, 0)
+        group.modelBox = _ChoiceBox()
+        group.modelBox.setAccessibleName("模型")
         group.modelBox.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
         group.modelBox.setEditable(True)
-        group.modelBox.setFixedHeight(26)
-        mrow.addWidget(group.modelBox, 1)
-        group.fetchButton = QPushButton("获取模型")
-        group.fetchButton.setObjectName("appleSecondaryBtn")
+        grid.addWidget(group.modelBox, 2, 1, 1, 2)
+        group.fetchButton = self._button("获取模型", lambda: self._fetch_models(group))
         group.fetchButton.setProperty("fetchModels", True)
-        group.fetchButton.setFixedHeight(26)
-        group.fetchButton.setCursor(Qt.PointingHandCursor)
-        group.fetchButton.clicked.connect(lambda: self._fetch_models(group))
-        mrow.addWidget(group.fetchButton)
-        grid.addLayout(mrow, 1, 2)
+        grid.addWidget(group.fetchButton, 2, 3)
         box.addLayout(grid)
 
         if kind == "draft":
@@ -1837,36 +1940,57 @@ class SettingsWindow(QWidget):
         self._refresh_mode_summaries()
 
     def _refresh_mode_summaries(self):
-        # 刷新两张互斥卡头部的一行精炼摘要
-        if hasattr(self, "apiSummaryLbl"):
-            dp = self._provider_of(self.draft)
-            dname = self.draft.table[dp].name
-            dmodel = self.draft.modelBox.currentText().strip() or self.draft.table[dp].default
-            pending = bool(self.draft.keyEdit.text().strip())
-            ready = not pending and bool(self._stored_key(self.draft))
-            self.apiSummaryLbl.setText(f"{dname} · {dmodel}" if dmodel else dname)
-            if self._conn_mode != "api":
-                caption = "未启用"
-            elif ready:
-                caption = "● 已配置"
-            else:
-                caption = "待保存" if pending else "待填密钥"
-            self._set_model_badge(self.apiBadgeLbl, caption, ready and self._conn_mode == "api")
-        if hasattr(self, "cliSummaryLbl"):
-            spec = cli_agents.CLI_AGENTS.get(self._cli_selected)
-            st = self._cli_statuses.get(self._cli_selected)
-            if spec:
-                self.cliSummaryLbl.setText(f"{spec.name} · {spec.vendor}")
-                connected = self._conn_mode == "cli" and bool(st and st["logged_in"])
-                if self._conn_mode != "cli":
-                    caption = "未启用"
-                elif not st:
-                    caption = "检测中"
-                elif connected:
-                    caption = "● 已登录"
-                else:
-                    caption = "待登录" if st["installed"] else "未安装"
-                self._set_model_badge(self.cliBadgeLbl, caption, connected)
+        if not hasattr(self, "draft"):
+            return
+        pending = bool(self.draft.keyEdit.text().strip())
+        ready = not pending and bool(self._stored_key(self.draft))
+        api = self._conn_mode == "api"
+        caption = "未启用" if not api else ("● 已配置" if ready else "待保存" if pending else "待填密钥")
+        self._set_model_badge(self.apiBadgeLbl, caption, api and ready)
+        show_speed = not api and self._cli_selected == "codex"
+        self.codexSpeedRow.setVisible(show_speed)
+        if show_speed:
+            self._refresh_codex_speed()
+        st = self._cli_statuses.get(self._cli_selected)
+        connected = not api and bool(st and st["logged_in"])
+        self._set_model_badge(self.cliBadgeLbl, "未启用" if api else self._agent_caption(st), connected)
+        provider = self._provider_of(self.draft)
+        agent = None if api else self._cli_selected
+        name = (providers.DRAFT_PROVIDERS[provider].name if api else
+                cli_agents.CLI_AGENTS[agent].name if agent in cli_agents.CLI_AGENTS else "当前工具")
+        thinking = draft.supports_thinking(provider, agent)
+        self.thinkingSwitch.setEnabled(thinking)
+        self._set_toggle_quiet(self.thinkingSwitch, thinking and settings.thinking())
+        self.thinkingHint.setText("开启后请求更深入的推理，可能增加等待时间。" if thinking else
+                                  f"伴聊暂不能调整 {name} 的推理深度，沿用模型默认设置。")
+
+        # 这一项位于「回复偏好」，始终反映已生效的连接，避免未登录的候选工具改变隐私设置。
+        active = settings.cli_agent() if settings.connection_mode() == "cli" else None
+        saved_provider = settings.draft_provider()
+        vision = draft.supports_vision(saved_provider, active)
+        source = (cli_agents.CLI_AGENTS[active].name if active in cli_agents.CLI_AGENTS
+                  else providers.DRAFT_PROVIDERS[saved_provider].name)
+        if not vision:
+            note = f"{source} 当前仅发送文字，已保留配图偏好。"
+        elif active == "claude":
+            version = ".".join(map(str, cli_agents.CLAUDE_VISION_MIN_VERSION))
+            note = f"Claude Code {version} 起可传图，旧版只发送文字。"
+        else:
+            note = "开启后发送当前动态的裁剪图，关闭后只发送识别出的文字。"
+        self.visionNote.setText(note)
+        self.momentsVisionSwitch.setEnabled(vision)
+        self._set_toggle_quiet(self.momentsVisionSwitch, vision and settings.moments_vision())
+        self._update_save_state()
+
+    @staticmethod
+    def _agent_caption(st):
+        if not st:
+            return "检测中"
+        if st["logged_in"]:
+            return "● 已登录" if st.get("auth_state") == "signed_in" else "● 检测到凭据"
+        if st.get("auth_state") == "unverified":
+            return "待验证"
+        return "待登录" if st["installed"] else "未安装"
 
     def _set_model_badge(self, badge, text, active):
         badge.setText(text)
@@ -1943,7 +2067,7 @@ class SettingsWindow(QWidget):
         group.status.setText("")
         group.status.hide()
 
-    # ---------- 二选一手风琴 + Jev 独立开关 + CLI Agent 逻辑 ----------
+    # ---------- 连接方式、Jev 与 CLI 状态 ----------
     @staticmethod
     def _repolish(widget: QWidget):
         st = widget.style()
@@ -1956,16 +2080,10 @@ class SettingsWindow(QWidget):
         is_cli = mode == "cli"
         self._conn_mode = "cli" if is_cli else "api"
 
-        self.cliRadioDot.set_checked(is_cli)
-        self.apiRadioDot.set_checked(not is_cli)
+        self.modeGroup.button(0 if is_cli else 1).setChecked(True)
         self.cliAccBody.setVisible(is_cli)
         self.apiAccBody.setVisible(not is_cli)
-
-        self.cliAccCard.setObjectName("accCardActive" if is_cli else "accCardIdle")
-        self.apiAccCard.setObjectName("accCardActive" if not is_cli else "accCardIdle")
-        self._repolish(self.cliAccCard)
-        self._repolish(self.apiAccCard)
-
+        self._sync_cli_action_buttons()
         if is_cli:
             self._refresh_cli_cards_async(auto_link=False)
 
@@ -1977,7 +2095,7 @@ class SettingsWindow(QWidget):
                     settings.save(connection_mode_text="cli", cli_agent_text=self._cli_selected)
                     self._show_feedback(f"已切换为 CLI Agent（{st['name']}），立即生效。")
                 else:
-                    self._show_feedback("已展开 CLI Agent，选中已登录的 Agent 或安装登录后即生效。")
+                    self._show_feedback("选择已登录的 CLI，或按提示完成登录。")
             else:
                 if self._stored_key(self.draft) and not self.draft.keyEdit.text().strip():
                     settings.save(connection_mode_text="api")
@@ -2007,62 +2125,52 @@ class SettingsWindow(QWidget):
     def _on_jev_enable_toggled(self, on: bool):
         if not on:
             settings.save(use_jev_on=False)
-            self._show_feedback("已关闭判断 · Jev。")
+            self._show_feedback("已关闭 Jev 情绪分析。")
         elif self._stored_key(self.jev) and not self.jev.keyEdit.text().strip():
             settings.save(use_jev_on=True)
-            self._show_feedback("已开启判断 · Jev，将在 1 对 1 聊天叠加紧张度分析与打分排序。")
+            self._show_feedback("已开启 Jev 情绪分析。")
         else:
             self._show_feedback("")
         self._apply_jev_toggle_ui(on)
 
     def _apply_cli_statuses(self, statuses: list[dict], auto_link: bool = False):
         self._cli_statuses = {s["id"]: s for s in statuses}
-        if self._cli_selected not in self._cli_cards:
-            best = next((s["id"] for s in statuses if s["logged_in"]), None) or next(
-                (s["id"] for s in statuses if s["installed"]), None
-            )
-            self._cli_selected = best or "codex"
-        for aid, btn in self._cli_cards.items():
+        for idx in range(self.agentBox.count()):
+            aid = self.agentBox.itemData(idx)
             st = self._cli_statuses.get(aid)
-            if not st:
-                continue
-            state = "ready" if st["logged_in"] else ("installed" if st["installed"] else "missing")
-            btn.set_status(st["status_text"], state)
-            btn.setChecked(aid == self._cli_selected)
+            self.agentBox.setItemData(idx, self._agent_caption(st), Qt.AccessibleDescriptionRole)
+        self.agentBox.view().viewport().update()
+        if self._cli_selected not in cli_agents.CLI_AGENTS:
+            self._cli_selected = "codex"
+        if auto_link and self._conn_mode == "cli":
+            current = self._cli_statuses.get(self._cli_selected, {})
+            best = self._cli_selected if current.get("logged_in") else next(
+                (st["id"] for st in statuses if st["logged_in"]), None
+            )
+            if self._cli_selected == "antigravity" and not current.get("logged_in"):
+                self._cli_note("请先安装 Antigravity CLI。" if not current.get("installed") else "请先完成 Google 授权，或点击「测试连接」。")
+            elif best:
+                self._select_cli_agent(best)
+                self._show_feedback(f"已选用 {self._cli_statuses[best]['name']}，可点击「测试连接」验证。")
+                return
+            else:
+                self._cli_note("还没有已登录的工具。请选择一个 CLI 完成安装和登录。")
         self._sync_cli_action_buttons()
         self._refresh_mode_summaries()
 
-        if auto_link:
-            best = next((s["id"] for s in statuses if s["logged_in"]), None) or next(
-                (s["id"] for s in statuses if s["installed"]), None
-            )
-            if not best:
-                self.cliStatusLabel.setText("暂未检测到已安装的 CLI Agent，请先选中一个大厂标签并点「一键安装」。")
-                return
-            self._cli_selected = best
-            for aid, btn in self._cli_cards.items():
-                btn.setChecked(aid == best)
-            self._sync_cli_action_buttons()
-            self._refresh_mode_summaries()
-            st = self._cli_statuses[best]
-            settings.save(connection_mode_text="cli", cli_agent_text=best, cli_model_text=self.cliModelEdit.text().strip())
-            if st["logged_in"]:
-                self.cliStatusLabel.setText(f"已自动连接 {st['name']}（{st['vendor']}），免 API Key 立即生效。")
-                self._show_feedback(f"已自动连接 {st['name']}。")
-            else:
-                self.cliStatusLabel.setText(f"已选中 {st['name']}，建议点「打开终端登录」或「测试连接」。")
-
     def _refresh_cli_cards(self):
         """同步刷新（供单测或安装回调后直接更新）。"""
-        self._apply_cli_statuses(cli_agents.detect_all(), auto_link=False)
+        self._apply_cli_statuses(cli_agents.detect_all(check_login=False), auto_link=False)
 
     def _refresh_cli_cards_async(self, auto_link: bool = False):
         """在后台线程探测 CLI Agent 状态，绝不阻塞 UI 主线程。"""
         if self._cli_detecting:
             return
         self._cli_detecting = True
+        self.autoButton.setEnabled(False)
+        self._detect_selection = self._cli_selected
         if auto_link:
-            self.cliStatusLabel.setText("正在后台扫描本机已安装的 CLI Agent…")
+            self._cli_note("正在检测本机的 CLI…")
 
         def _job():
             try:
@@ -2078,43 +2186,83 @@ class SettingsWindow(QWidget):
 
     def _on_cli_detect_done(self, statuses: list, auto_link: bool):
         self._cli_detecting = False
+        self.autoButton.setEnabled(True)
         if statuses:
-            self._apply_cli_statuses(statuses, auto_link=auto_link)
+            self._apply_cli_statuses(statuses, auto_link=auto_link and self._detect_selection == self._cli_selected)
         elif self._conn_mode == "cli":
+            self._cli_note("检测失败，请重新检测。")
             self._set_model_badge(self.cliBadgeLbl, "检测失败", False)
 
     def _select_cli_agent(self, agent_id: str):
-        self._cli_selected = agent_id
-        for aid, btn in self._cli_cards.items():
-            btn.setChecked(aid == agent_id)
+        if agent_id != self._cli_selected:
+            self._cli_models[self._cli_selected] = self.cliModelEdit.text()
+            self.feedback.clear()
+            self._cli_selected = agent_id
+            self.cliModelEdit.setText(self._cli_models.get(agent_id, settings.cli_model(agent_id)))
+        self._cli_note("")
+        st = self._cli_statuses.get(agent_id)
+        if st and st["logged_in"] and self._conn_mode == "cli":
+            settings.save(connection_mode_text="cli", cli_agent_text=agent_id)
+        elif st and not st["logged_in"]:
+            self._cli_note("完成登录后可切换到此工具，当前连接保持不变。" if st["installed"] else
+                           "请先安装并登录此工具。当前连接保持不变。")
         self._sync_cli_action_buttons()
         self._refresh_mode_summaries()
-        st = self._cli_statuses.get(agent_id)
-        if st and st["logged_in"]:
-            settings.save(connection_mode_text="cli", cli_agent_text=agent_id)
-            self.cliStatusLabel.setText(f"已自动连接 {st['name']}（已登录可用），免 API Key 即刻生效。")
-        elif st and st["installed"]:
-            self.cliStatusLabel.setText(f"{st['name']} 已安装，点「打开终端登录」完成授权或直接点「测试连接」。")
+
+    def _cli_note(self, text):
+        self.cliStatusLabel.setText(text)
+        self.cliStatusLabel.setVisible(bool(text))
+
+    def _refresh_codex_speed(self):
+        speed = settings.codex_speed()
+        self.codexSpeedButtons[speed].setChecked(True)
+        self.codexSpeedHint.setText("Fast 需模型支持，可能消耗更多额度" if speed == "fast"
+                                    else "仅影响伴聊，不改变 Codex 全局设置")
+
+    def _codex_speed_changed(self, speed: str):
+        try:
+            settings.save(codex_speed_text=speed)
+        except (OSError, ValueError):
+            self._show_feedback("速度设置保存失败，请检查配置文件。", error=True)
         else:
-            spec = cli_agents.CLI_AGENTS[agent_id]
-            self.cliStatusLabel.setText(f"{spec.name} 尚未安装，点「一键安装」自动部署（{spec.install_pkg}）。")
+            self._show_feedback("Codex 速度已保存，下次起草生效。")
+        self._refresh_codex_speed()
 
     def _sync_cli_action_buttons(self):
-        st = self._cli_statuses.get(self._cli_selected)
-        if not st:
-            return
-        self.cliInstallBtn.setEnabled(not st["installed"])
-        self.cliInstallBtn.setText("已安装" if st["installed"] else f"一键安装 {st['name']}")
-        self.cliLoginBtn.setEnabled(st["installed"])
-        self.cliTestBtn.setEnabled(st["installed"])
+        aid = self._cli_selected
+        self.agentBox.setCurrentIndex(self.agentBox.findData(aid))
+        self.autoButton.setText("重新检测" if aid == "antigravity" else "检测并连接")
+        self.autoButton.setToolTip("重新检查 Antigravity 的安装和登录状态" if aid == "antigravity" else
+                                   "检测本机 CLI，优先连接当前已登录的工具")
+        st = self._cli_statuses.get(aid)
+        installed = bool(st and st["installed"])
+        logged_in = bool(st and st["logged_in"])
+        self.cliInstallBtn.setVisible(bool(st and not installed))
+        self.cliInstallBtn.setEnabled(not self._installing)
+        external = aid in cli_agents.CLI_AGENTS and cli_agents.CLI_AGENTS[aid].install_kind == "external"
+        self.cliInstallBtn.setText("前往官网安装 ↗" if external else "安装 CLI")
+        self.cliModelEdit.setEnabled(not st or installed)
+        self.cliLoginBtn.setVisible(installed)
+        self.cliLoginBtn.setText("重新登录" if logged_in else "终端登录")
+        self.cliTestBtn.setVisible(installed)
+        self.cliTestBtn.setEnabled(not self._testing)
+        self.cliLoginBtn.setObjectName("appleSecondaryBtn" if logged_in else "applePrimaryBtn")
+        self._repolish(self.cliLoginBtn)
 
     def _auto_detect_and_link_cli(self):
         self._refresh_cli_cards_async(auto_link=True)
 
     def _install_selected_cli(self):
         aid = self._cli_selected
+        spec = cli_agents.CLI_AGENTS[aid]
+        if spec.install_kind == "external":
+            ok = QDesktopServices.openUrl(QUrl(spec.install_pkg))
+            self._status_refresh = ok
+            self._cli_note("按 Google 指南安装 agy，返回后重新检测并登录。" if ok else f"请打开 {spec.install_pkg} 安装。")
+            return
+        self._installing = aid
         self.cliInstallBtn.setEnabled(False)
-        self.cliStatusLabel.setText(f"正在后台安装 {cli_agents.CLI_AGENTS[aid].name}…")
+        self._cli_note(f"正在安装 {spec.name}…")
 
         def _job():
             ok, msg = cli_agents.install_agent(aid, on_progress=self._cli_sig.progress.emit)
@@ -2123,45 +2271,65 @@ class SettingsWindow(QWidget):
         threading.Thread(target=_job, daemon=True).start()
 
     def _on_cli_progress(self, text: str):
-        self.cliStatusLabel.setText(text)
+        if self._installing == self._cli_selected:
+            self._cli_note(text)
 
     def _on_cli_install_done(self, agent_id: str, ok: bool, msg: str):
-        self._refresh_cli_cards()
-        self.cliStatusLabel.setText(msg)
-        if ok and self._cli_statuses.get(agent_id, {}).get("logged_in"):
-            settings.save(connection_mode_text="cli", cli_agent_text=agent_id)
-            self._show_feedback(f"{cli_agents.CLI_AGENTS[agent_id].name} 已安装并连接。")
+        self._installing = None
+        self._sync_cli_action_buttons()
+        if agent_id == self._cli_selected:
+            self._cli_note(msg)
+        self._refresh_cli_cards_async()
 
     def _login_selected_cli(self):
         _ok, msg = cli_agents.launch_login_terminal(self._cli_selected)
-        self.cliStatusLabel.setText(msg)
+        self._status_refresh = _ok
+        self._cli_note(msg)
 
     def _test_selected_cli(self):
         aid = self._cli_selected
         model = self.cliModelEdit.text().strip() or None
+        speed = settings.codex_speed() if aid == "codex" else "standard"
+        thinking = self.thinkingSwitch.isEnabled() and self.thinkingSwitch.isChecked()
+        self._testing = aid
+        self._tested_model = model
         self.cliTestBtn.setEnabled(False)
-        self.cliStatusLabel.setText(f"正在向 {cli_agents.CLI_AGENTS[aid].name} 发送测试请求…")
+        self._cli_note(f"正在向 {cli_agents.CLI_AGENTS[aid].name} 发送测试请求…")
 
         def _job():
             try:
                 out = cli_agents.chat(
-                    aid, '只输出 JSON 数组 ["连接成功"]', ["测试连接"], model=model, timeout=25
+                    aid, '只输出 JSON 数组 ["连接成功"]', ["测试连接"], model=model, timeout=25,
+                    thinking=thinking, codex_speed=speed,
                 )
-                self._cli_sig.test_done.emit(aid, True, f"连接成功，返回：{out[:60]}")
+                result = out.strip().removeprefix("```json").removeprefix("```").removesuffix("```").strip()
+                try:
+                    ok = json.loads(result) == ["连接成功"]
+                except ValueError:
+                    ok = False
+                self._cli_sig.test_done.emit(aid, ok, "连接成功。" if ok else "未收到预期的测试回复，请检查模型和登录状态。")
             except Exception as exc:
                 self._cli_sig.test_done.emit(aid, False, f"测试失败：{exc}")
 
         threading.Thread(target=_job, daemon=True).start()
 
     def _on_cli_test_done(self, agent_id: str, ok: bool, msg: str):
+        self._testing = None
         self.cliTestBtn.setEnabled(True)
-        self.cliStatusLabel.setText(msg)
+        if (agent_id != self._cli_selected or self._conn_mode != "cli" or
+                self._tested_model != (self.cliModelEdit.text().strip() or None)):
+            return
+        self._cli_note(msg)
         if ok:
+            if agent_id in self._cli_statuses:
+                self._cli_statuses[agent_id].update(installed=True, logged_in=True, auth_state="signed_in")
+                self._sync_cli_action_buttons()
             settings.save(connection_mode_text="cli", cli_agent_text=agent_id,
                           cli_model_text=self.cliModelEdit.text().strip())
+            self._refresh_mode_summaries()
             self._show_feedback(f"{cli_agents.CLI_AGENTS[agent_id].name} 测试通过并已保存。")
 
-    # ---------- 主题样式（严格 Apple HIG 语义色） ----------
+    # ---------- 主题样式 ----------
     def apply_theme(self, mode: str, pref: str | None = None):
         self._theme = "dark" if mode == "dark" else "light"
         if pref is not None:
@@ -2178,10 +2346,7 @@ class SettingsWindow(QWidget):
             item.set_theme(self._theme)
         for t in self._toggles:
             t.set_theme(self._theme)
-        for c in self._cli_cards.values():
-            c.set_theme(self._theme)
-        self.cliRadioDot.set_theme(self._theme)
-        self.apiRadioDot.set_theme(self._theme)
+        self.agentBox.view().viewport().update()
         self.lightCard.set_theme(self._theme)
         self.darkCard.set_theme(self._theme)
         self.autoCard.set_theme(self._theme)
@@ -2202,8 +2367,20 @@ class SettingsWindow(QWidget):
             pass
 
         self.setStyleSheet(
-            f"QWidget {{ font-family: 'SF Pro Text', 'PingFang SC', 'Microsoft YaHei UI', 'Segoe UI', sans-serif; }}"
+            "QWidget { font-family: 'SF Pro Text', 'PingFang SC', 'Segoe UI Variable Text', 'Microsoft YaHei UI', 'Segoe UI'; font-size: 13px; }"
+            "QScrollArea { border: none; background: transparent; }"
+            "QScrollBar:vertical { width: 10px; background: transparent; margin: 0; }"
+            f"QScrollBar::handle:vertical {{ background: {pal['seg_border']}; min-height: 32px; margin: 0 2px; border-radius: 3px; }}"
+            f"QScrollBar::handle:vertical:hover {{ background: {pal['text_sec']}; }}"
+            "QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0px; }"
+            "QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: transparent; }"
             f"QWidget#appleSettingsHost {{ background: {pal['canvas']}; }}"
+            f"QMessageBox {{ background: {pal['canvas']}; }}"
+            f"QMessageBox QLabel {{ color: {pal['text']}; padding: 8px 0; }}"
+            f"QMessageBox QPushButton {{ background: {pal['btn_bg']}; color: {pal['text']}; "
+            f"border: 1px solid {pal['input_border']}; border-radius: 8px; padding: 6px 16px; }}"
+            f"QMessageBox QPushButton:default {{ background: {pal['accent']}; color: white; }}"
+            f"QMessageBox QPushButton:focus {{ border-color: {pal['seg_focus']}; }}"
             f"QDialog#nameCorrection {{ background: {pal['canvas']}; }}"
             f"QPushButton#correctName {{ background: transparent; border: none; border-radius: 6px; "
             f"color: {pal['accent']}; font-size: 12px; }}"
@@ -2211,39 +2388,38 @@ class SettingsWindow(QWidget):
             f"QFrame#appleShell {{ background: {pal['canvas']}; border: none; }}"
             f"QFrame#appleSidebar {{ background: {pal['sidebar']}; border: none; border-right: 1px solid {pal['hairline']}; }}"
             f"QFrame#appleCanvas {{ background: {pal['canvas']}; border: none; }}"
-            f"QLabel#sidebarBrand {{ color: {pal['text']}; font-size: 14px; font-weight: 600; background: transparent; }}"
-            f"QLabel#pageTitle {{ color: {pal['text']}; font-size: 18px; font-weight: 600; background: transparent; }}"
-            f"QLabel#sectionLabel {{ color: {pal['text_sec']}; font-size: 11.5px; font-weight: 600; padding-left: 4px; background: transparent; }}"
-            f"QLabel#rowTitle {{ color: {pal['text']}; font-size: 12.5px; font-weight: 500; background: transparent; }}"
-            f"QLabel#accTitle {{ color: {pal['text']}; font-size: 13px; font-weight: 600; background: transparent; }}"
-            f"QLabel#rowSub {{ color: {pal['text_sec']}; font-size: 11px; background: transparent; }}"
-            f"QLabel#warnHint {{ color: {pal['orange']}; font-size: 11px; background: transparent; }}"
-            f"QLabel#okHint {{ color: {pal['green']}; font-size: 11px; font-weight: 500; background: transparent; }}"
-            f"QLabel#feedbackLbl {{ color: {pal['green']}; font-size: 11.5px; background: transparent; }}"
+            f"QLabel#sidebarBrand {{ color: {pal['text']}; font-size: 16px; font-weight: 600; }}"
+            f"QLabel#pageTitle {{ color: {pal['text']}; font-size: 21px; font-weight: 600; }}"
+            f"QLabel#sectionLabel {{ color: {pal['text_sec']}; font-size: 13px; font-weight: 600; padding-left: 4px; }}"
+            f"QLabel#rowTitle {{ color: {pal['text']}; font-size: 14px; font-weight: 500; }}"
+            f"QLabel#rowSub, QLabel#feedbackLbl {{ color: {pal['text_sec']}; font-size: 12px; }}"
+            f"QLabel#warnHint {{ color: {pal['orange']}; font-size: 12px; }}"
             f"QLabel#liveChip {{ background: {pal['green_soft']}; color: {pal['green_text']}; "
-            f"border-radius: 9px; padding: 2px 8px; font-size: 10.5px; font-weight: 600; }}"
+            f"border-radius: 9px; padding: 2px 8px; font-size: 12px; font-weight: 600; }}"
             f"QLabel#idleChip {{ background: {pal['idle_pill_bg']}; color: {pal['text_sec']}; "
-            f"border-radius: 9px; padding: 2px 8px; font-size: 10.5px; font-weight: 500; }}"
-            f"QLabel#accentChip {{ background: {pal['accent_soft']}; color: {pal['accent']}; "
-            f"border-radius: 8px; padding: 1px 6px; font-size: 10px; font-weight: 600; }}"
-            f"QFrame#engineOuterGroup {{ background: {pal['outer_well']}; border: 1px solid {pal['card_border']}; border-radius: 12px; }}"
-            f"QFrame#accCardActive {{ background: {pal['card']}; border: 1.5px solid {pal['accent']}; border-radius: 9px; }}"
-            f"QFrame#accCardIdle {{ background: {pal['card_dim']}; border: 1px solid {pal['card_border']}; border-radius: 9px; }}"
-            f"QFrame#sharedThinkCard {{ background: {pal['card']}; border: 1px solid {pal['card_border']}; border-radius: 9px; }}"
-            f"QFrame#appleGroup {{ background: {pal['card']}; border: 1px solid {pal['card_border']}; border-radius: 10px; }}"
+            f"border-radius: 9px; padding: 2px 8px; font-size: 12px; font-weight: 500; }}"
+            f"QFrame#appleGroup {{ background: {pal['card']}; border: 1px solid {pal['card_border']}; border-radius: 13px; }}"
             f"QFrame#appleHairline {{ background: {pal['hairline']}; border: none; }}"
             f"QLineEdit#appleInput, QSpinBox#appleSpin, QComboBox#appleCombo {{ "
             f"background: {pal['input_bg']}; color: {pal['text']}; border: 1px solid {pal['input_border']}; "
-            f"border-radius: 6px; padding: 2px 8px; font-size: 12px; }}"
-            f"QSpinBox#appleSpin::up-button, QSpinBox#appleSpin::down-button {{ "
-            f"width: 16px; border: none; background: transparent; }}"
-            f"QComboBox#appleCombo::drop-down {{ border: none; width: 20px; }}"
+            f"border-radius: 8px; padding: 2px 8px; font-size: 13px; }}"
+            f"QFrame#stepper {{ background: {pal['btn_bg']}; border-radius: 9px; border: 1px solid {pal['card_border']}; }}"
+            "QSpinBox#appleSpin { padding: 0; border: none; background: transparent; }"
+            f"QPushButton#stepButton {{ color: {pal['text']}; background: {pal['btn_bg']}; font-size: 16px;"
+            f"border: none; border-radius: 7px; }}"
+            f"QPushButton#stepButton:disabled {{ color: {pal['text_sec']}; }}"
+            f"QPushButton#stepButton:hover, QPushButton#stepButton:focus {{ background: {pal['accent_soft']}; }}"
+            "QComboBox#appleCombo { padding-right: 24px; }"
+            "QComboBox#appleCombo::drop-down { border: none; width: 0px; }"
+            "QComboBox#appleCombo::down-arrow { image: none; }"
+            "QComboBox#appleCombo QAbstractItemView::item { min-height: 30px; padding: 1px 8px; }"
+            f"QComboBox#appleCombo QLineEdit {{ background: transparent; color: {pal['text']}; border: none; }}"
             f"QLineEdit#appleInput:focus, QSpinBox#appleSpin:focus, QComboBox#appleCombo:focus {{ border: 1.5px solid {pal['accent']}; }}"
             f"QComboBox#appleCombo QAbstractItemView {{ background: {pal['card']}; color: {pal['text']}; "
             f"selection-background-color: {pal['accent']}; selection-color: #ffffff; border: 1px solid {pal['card_border']}; }}"
-            f"QPlainTextEdit#appleTextArea {{ background: transparent; color: {pal['text']}; border: none; font-size: 11.5px; }}"
+            f"QPlainTextEdit#appleTextArea {{ background: transparent; color: {pal['text']}; border: none; font-size: 12px; }}"
             f"QPushButton#chatListButton {{ background: transparent; border: none; border-radius: 8px; "
-            f"text-align: left; padding-left: 12px; color: {pal['text']}; font-size: 12.5px; font-weight: 500; }}"
+            f"text-align: left; padding-left: 16px; color: {pal['text']}; font-size: 14px; font-weight: 500; }}"
             f"QPushButton#chatListButton:enabled:hover, QPushButton#chatListButton:focus {{ background: {pal['nav_hover']}; }}"
             f"QPushButton#chatListButton:pressed {{ background: {pal['accent_soft']}; }}"
             f"QLabel#chatListCount {{ background: transparent; color: {pal['accent']}; font-size: 12px; }}"
@@ -2258,37 +2434,46 @@ class SettingsWindow(QWidget):
             f"QListView#chatList {{ background: transparent; border: none; outline: 0; color: {pal['text']}; font-size: 13px; }}"
             f"QCheckBox#appleCheck {{ color: {pal['text']}; font-size: 12px; spacing: 6px; }}"
             f"QPushButton#applePrimaryBtn {{ background: {pal['accent']}; color: #ffffff; border: none; "
-            f"border-radius: 6px; padding: 0 14px; font-size: 12px; font-weight: 500; }}"
+            f"border-radius: 8px; padding: 0 14px; font-size: 13px; font-weight: 500; }}"
             f"QPushButton#applePrimaryBtn:hover {{ background: {pal['accent_hover']}; }}"
             f"QPushButton#applePrimaryBtn:disabled {{ background: {pal['idle_pill_bg']}; color: {pal['text_sec']}; }}"
             f"QPushButton#appleSecondaryBtn {{ background: {pal['btn_bg']}; color: {pal['text']}; "
-            f"border: 1px solid {pal['input_border']}; border-radius: 6px; padding: 0 11px; font-size: 12px; }}"
+            f"border: 1px solid {pal['input_border']}; border-radius: 8px; padding: 0 11px; font-size: 13px; }}"
             f"QPushButton#appleSecondaryBtn:hover {{ background: {pal['btn_hover']}; }}"
             f"QPushButton#appleSecondaryBtn[fetchModels=true] {{ padding: 0 6px; }}"
             f"QPushButton#keyLink {{ background: transparent; color: {pal['accent']}; font-size: 12px; "
             f"border: none; border-radius: 4px; padding: 2px 4px; }}"
             f"QPushButton#keyLink:hover, QPushButton#keyLink:focus {{ background: {pal['accent_soft']}; }}"
             f"QPushButton#appleSecondaryBtn:disabled {{ color: {pal['text_sec']}; opacity: 0.5; }}"
-            f"QFrame#appleSegTrack {{ background: {pal['seg_track']}; border-radius: 8px; border: none; }}"
-            f"QPushButton#appleSegBtn {{ background: transparent; color: {pal['text']}; border: none; "
-            f"border-radius: 6px; font-size: 12px; font-weight: 500; }}"
+            f"QFrame#appleSegTrack {{ background: {pal['seg_track']}; border-radius: 9px; "
+            f"border: 1px solid {pal['seg_border']}; }}"
+            f"QPushButton#appleSegBtn {{ background: transparent; color: {pal['text']}; "
+            f"border: 1px solid transparent; border-radius: 6px; font-size: 12px; font-weight: 500; }}"
+            f"QPushButton#appleSegBtn:hover {{ background: {pal['nav_hover']}; }}"
             f"QPushButton#appleSegBtn:checked {{ background: {pal['seg_active']}; color: {pal['text']}; font-weight: 600; }}"
-            f"QPushButton#agentTagBtn {{ background: {pal['canvas']}; color: {pal['text']}; "
-            f"border: 1px solid {pal['card_border']}; border-radius: 9px; padding: 6px 10px; "
-            f"text-align: left; font-size: 11.5px; }}"
-            f"QPushButton#agentTagBtn:hover {{ border-color: {pal['accent']}; }}"
-            f"QPushButton#agentTagBtn:checked {{ background: {pal['accent_soft']}; border: 1.5px solid {pal['accent']}; font-weight: 600; }}"
+            f"QPushButton#appleSegBtn:focus {{ border-color: {pal['seg_focus']}; }}"
+            f"QPushButton#appleSecondaryBtn:focus, QPushButton#applePrimaryBtn:focus {{ border: 1px solid {pal['seg_focus']}; }}"
+            f"QPushButton#appleSecondaryBtn:pressed {{ background: {pal['idle_pill_bg']}; }}"
+            f"QPushButton#applePrimaryBtn:pressed {{ background: {pal['accent_hover']}; }}"
         )
 
     # ---------- 数据加载与保存 ----------
+    def _open_selected_dir(self):
+        path = self.dirEdit.text().strip() or settings.default_collected_dir()
+        if path == settings.collected_dir():
+            self.owner._open_collected_dir()
+        elif not os.path.isdir(path):
+            self._show_feedback("所选文件夹不存在，请先选择已有的文件夹。", error=True)
+        elif not QDesktopServices.openUrl(QUrl.fromLocalFile(os.path.abspath(path))):
+            self._show_feedback("无法打开所选文件夹，请检查访问权限。", error=True)
+
     def _pick_collected_dir(self):
         cur = self.dirEdit.text().strip() or settings.collected_dir()
         chosen = QFileDialog.getExistingDirectory(self, "选择聊天记录落盘文件夹", cur)
         if chosen:
             norm = os.path.normpath(chosen)
             self.dirEdit.setText(norm)
-            settings.save(collected_dir_text=norm)
-            self._show_feedback("落盘目录已更新。")
+            self._show_feedback("保存设置后，新的聊天记录将写入所选文件夹。")
 
     def _open_update_url(self):
         if self._update_info:
@@ -2332,6 +2517,16 @@ class SettingsWindow(QWidget):
         )
 
     def _clear_persona(self):
+        confirm = QMessageBox(self)
+        confirm.setWindowTitle("清空口吻学习记录")
+        confirm.setText("清空本地学习的口吻和纠偏记录？此操作无法撤销。")
+        clear = confirm.addButton("清空记录", QMessageBox.DestructiveRole)
+        cancel = confirm.addButton("取消", QMessageBox.RejectRole)
+        confirm.setDefaultButton(cancel)
+        window_track.set_native_dark_titlebar(int(confirm.winId()), self._theme == "dark")
+        confirm.exec()
+        if confirm.clickedButton() != clear:
+            return
         persona.clear()
         self.refresh_persona_summary()
         self.refresh_sample_nudge(self.owner._sample_count)
@@ -2343,12 +2538,13 @@ class SettingsWindow(QWidget):
         self.updateCard.show()
         self._nav_items[3].set_dot(True)
 
-    def _set_toggle_quiet(self, toggle: _AppleToggle, checked: bool):
+    def _set_toggle_quiet(self, toggle: QCheckBox, checked: bool):
         toggle.blockSignals(True)
         toggle.setChecked(bool(checked))
         toggle.blockSignals(False)
 
     def load(self):
+        self._loading = True
         rel = settings.relationship()
         r_idx = next((i for i, (_, val) in enumerate(_RELATIONSHIPS) if val == rel), len(_RELATIONSHIPS) - 1)
         self.relationshipBox.setCurrentIndex(r_idx)
@@ -2357,25 +2553,28 @@ class SettingsWindow(QWidget):
         self.styleEdit.setText(settings.style())
         self.contextBox.setValue(settings.context())
         self._set_toggle_quiet(self.targetSwitch, settings.reply_target())
+        self._set_toggle_quiet(self.atCheck, settings.at_prefix())
+        self.atCheck.setEnabled(self.targetSwitch.isChecked())
         self._set_toggle_quiet(self.noiseSwitch, settings.group_noise_filter())
         self._set_toggle_quiet(self.protectSwitch, settings.protect_pending_reply())
         self._set_toggle_quiet(self.personaSwitch, settings.persona_learning())
-        self._set_toggle_quiet(self.momentsVisionSwitch, settings.moments_vision())
         self._set_group(self.jev, settings.jev_provider(), settings.jev_model())
         self._set_group(self.draft, settings.draft_provider(), settings.draft_model())
         self.baseEdit.setText(settings.draft_base_url())
-        self._set_toggle_quiet(self.thinkingSwitch, settings.thinking())
-        self._cli_selected = settings.cli_agent() or self._cli_selected or "codex"
+        self._cli_selected = settings.cli_agent() or "codex"
+        self._cli_models.clear()
+        self._cli_note("")
         self.cliModelEdit.setText(settings.cli_model())
         self._switch_conn_mode(settings.connection_mode(), user_action=False)
         jev_on = settings.use_jev()
         self._set_toggle_quiet(self.jevEnableSwitch, jev_on)
         self._apply_jev_toggle_ui(jev_on)
         self._refresh_cli_cards_async(auto_link=False)
-        self._set_toggle_quiet(self.updateSwitch, settings.check_update())
+        self._set_toggle_quiet(self.updateSwitch, settings.check_update() and update.valid_repo(settings.update_repo()))
         self.repoEdit.setText(settings.update_repo())
         self.dirEdit.setText(settings.collected_dir())
         self._set_toggle_quiet(self.glowSwitch, settings.glow_border())
+        self._preview_glow(self.glowSwitch.isChecked())
         self._set_toggle_quiet(self.defaultCompanionSwitch, settings.default_companion_on())
         self._set_toggle_quiet(self.defaultSyncSwitch, settings.default_sync_on())
         self.set_debug_switch(settings.debug_view())
@@ -2384,10 +2583,13 @@ class SettingsWindow(QWidget):
         self.refresh_persona_summary()
         self.refresh_sample_nudge(self.owner._sample_count)
         self.feedback.setText("")
+        self._saved_fields = self._fields()
+        self._loading = False
+        self._update_save_state()
 
     def _thinking_toggled(self, on: bool):
         settings.save(thinking_on=on)
-        self._show_feedback("深度思考模式已开启（慢但更细）。" if on else "已切回快速模式（响应更快）。")
+        self._show_feedback("已开启深度思考。" if on else "已关闭深度思考。")
 
     def _persona_toggled(self, on: bool):
         settings.save(persona_learning_on=on)
@@ -2395,21 +2597,31 @@ class SettingsWindow(QWidget):
 
     def _noise_toggled(self, on: bool):
         settings.save(group_noise_filter_on=on)
-        self._show_feedback("已开启群聊噪点过滤。" if on else "已关闭群聊噪点过滤。")
+        self._show_feedback("已开启过滤无关消息。" if on else "已关闭过滤无关消息。")
 
     def _protect_toggled(self, on: bool):
         settings.save(protect_pending_reply_on=on)
-        self._show_feedback("已开启待发建议保护。" if on else "已关闭待发建议保护。")
+        self._show_feedback("已开启保留待发建议。" if on else "已关闭保留待发建议。")
 
     def _target_toggled(self, on: bool):
+        self.atCheck.setEnabled(on)
         settings.save(reply_target_on=on)
         self._show_feedback("已开启群聊指定回复对象。" if on else "已关闭群聊指定回复对象。")
 
+    def _at_prefix_toggled(self, on: bool):
+        settings.save(at_prefix_on=on)
+        self._show_feedback("填入时添加 @ 和群友名称。" if on else "填入时只写回复正文。")
+
     def _moments_vision_toggled(self, on: bool):
         settings.save(moments_vision_on=on)
-        self._show_feedback("朋友圈评论已开启看图 + 读文模式。" if on else "朋友圈评论已切为仅离线 OCR 文字模式（绝不传图）。")
+        self._show_feedback("评论将优先参考配图，模型不接受图片时使用文字。" if on else "朋友圈评论只发送文字，不传图。")
 
     def _update_toggled(self, on: bool):
+        if on and not update.valid_repo(settings.update_repo()):
+            self._set_toggle_quiet(self.updateSwitch, False)
+            self._show_feedback("请先保存有效的更新来源，再开启检查。", error=True)
+            self.repoEdit.setFocus()
+            return
         settings.save(check_update_on=on)
         self._show_feedback("已开启启动检查更新。" if on else "已关闭启动检查更新。")
 
@@ -2447,8 +2659,13 @@ class SettingsWindow(QWidget):
         if self.owner.on_toggle_debug:
             self.owner.on_toggle_debug(on)
 
+    def _preview_glow(self, on: bool):
+        for card in (self.lightCard, self.darkCard, self.autoCard):
+            card.set_glow(on)
+
     def _glow_toggled(self, on: bool):
         settings.save(glow_border_on=on)
+        self._preview_glow(on)
         self.owner._refresh_glow_visibility()
 
     def set_debug_switch(self, on: bool):
@@ -2456,11 +2673,18 @@ class SettingsWindow(QWidget):
 
     def _show_feedback(self, text: str, error: bool = False):
         pal = _APPLE[self._theme]
-        color = pal["red"] if error else pal["green"]
-        self.feedback.setStyleSheet(f"color: {color}; font-size: 11.5px; background: transparent;")
+        color = pal["red"] if error else pal["green_text"]
+        self.feedbackTimer.start(8000 if error else 3500)
+        self.feedback.setStyleSheet(f"color: {color}; font-size: 12px; background: transparent;")
         self.feedback.setText(text)
 
     def _save(self):
+        repo = self.repoEdit.text().strip()
+        if (self.updateSwitch.isChecked() or repo and repo != settings.update_repo()) and not update.valid_repo(repo):
+            self._select_tab(3)
+            self.repoEdit.setFocus()
+            self._show_feedback("请按「所有者/仓库名」填写更新来源，或先关闭启动检查。", error=True)
+            return
         relationship = _RELATIONSHIPS[self.relationshipBox.currentIndex()][1] or self.relEdit.text().strip()
         jev_provider = self._provider_of(self.jev)
         draft_provider = self._provider_of(self.draft)
@@ -2469,7 +2693,7 @@ class SettingsWindow(QWidget):
             self._show_feedback("请填写关系背景，或选择一个已有选项。", error=True)
             self._select_tab(1)
             return
-        conn_mode = self._conn_mode
+        conn_mode = self._conn_mode if self._pending_connection() else None
         use_jev_on = self.jevEnableSwitch.isChecked()
         if conn_mode == "api":
             if draft_provider in providers.CUSTOM and not base:
@@ -2485,7 +2709,7 @@ class SettingsWindow(QWidget):
                 self._select_tab(2)
                 return
         if use_jev_on and not self.jev.keyEdit.text().strip() and not self._stored_key(self.jev):
-            self._show_feedback("请填写所选来源的判断密钥，或关闭「判断 · Jev」。", error=True)
+            self._show_feedback("请填写判断密钥，或关闭「Jev 情绪分析」。", error=True)
             self._select_tab(2)
             self.jev.keyEdit.setFocus()
             return
@@ -2505,20 +2729,18 @@ class SettingsWindow(QWidget):
                 draft_base_url_text=base if conn_mode == "api" else None,
                 reply_target_on=self.targetSwitch.isChecked(),
                 style_text=self.styleEdit.text().strip(),
-                thinking_on=self.thinkingSwitch.isChecked(),
                 check_update_on=self.updateSwitch.isChecked(),
-                update_repo_text=self.repoEdit.text().strip(),
+                update_repo_text=repo,
                 collected_dir_text=cdir,
                 glow_border_on=self.glowSwitch.isChecked(),
                 group_noise_filter_on=self.noiseSwitch.isChecked(),
                 protect_pending_reply_on=self.protectSwitch.isChecked(),
                 persona_learning_on=self.personaSwitch.isChecked(),
-                moments_vision_on=self.momentsVisionSwitch.isChecked(),
                 default_companion_on_val=self.defaultCompanionSwitch.isChecked(),
                 default_sync_on_val=self.defaultSyncSwitch.isChecked(),
                 connection_mode_text=conn_mode,
-                cli_agent_text=self._cli_selected,
-                cli_model_text=self.cliModelEdit.text().strip(),
+                cli_agent_text=self._cli_selected if conn_mode == "cli" else None,
+                cli_model_text=self.cliModelEdit.text().strip() if conn_mode == "cli" else None,
                 use_jev_on=use_jev_on,
             )
         except Exception:
@@ -2527,4 +2749,4 @@ class SettingsWindow(QWidget):
         self.load()
         self.owner._refresh_rail_buttons()
         self.owner._refresh_glow_visibility()
-        self._show_feedback("设置已保存，立即生效。")
+        self._show_feedback("设置已保存。")

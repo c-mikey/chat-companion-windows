@@ -1,4 +1,5 @@
 """密钥初始化、引导与来源切换。只用临时配置，不读写真实密钥或访问网络。"""
+import json
 import os
 import tempfile
 import unittest
@@ -6,8 +7,8 @@ from contextlib import ExitStack
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QApplication, QLineEdit
+from PySide6.QtCore import Qt, QTimer
+from PySide6.QtWidgets import QApplication, QLineEdit, QMessageBox
 
 from app import persona, settings, settings_win
 from core import jev_client, providers
@@ -22,6 +23,7 @@ class KeySetupTests(unittest.TestCase):
         stack = ExitStack()
         self.addCleanup(stack.close)
         root = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+        stack.enter_context(patch.dict(os.environ, {"CODEX_HOME": str(root)}))
         self.cfg = root / "config.json"
         self.env = {}
         stack.enter_context(patch.object(settings, "_CONFIG", str(self.cfg)))
@@ -44,6 +46,54 @@ class KeySetupTests(unittest.TestCase):
         self.app.processEvents()
         return w
 
+    def test_codex_speed_is_independent_and_only_visible_for_codex(self):
+        cfg = self.cfg.with_suffix(".toml")
+        cfg.write_text('service_tier = "fast"', encoding="utf-8")
+        settings.save(connection_mode_text="cli", cli_agent_text="codex")
+        w = self.window()
+        buttons = w.codexSpeedButtons
+        self.assertTrue(w.codexSpeedRow.isVisible())
+        self.assertEqual(set(buttons), {"standard", "fast"})
+        self.assertTrue(buttons["fast"].isChecked())
+        self.assertIn("额度", w.codexSpeedHint.text())
+        cfg.write_text('service_tier = "default"', encoding="utf-8")
+        w.load()
+        self.assertTrue(buttons["fast"].isChecked())
+        for pref in ("standard", "fast"):
+            buttons[pref].click()
+            self.assertEqual(settings.codex_speed(), pref)
+            settings.save(thinking_on=True)
+            w.load()
+            self.assertTrue(buttons[pref].isChecked())
+            self.assertTrue(settings.thinking())
+        self.assertEqual(cfg.read_text(encoding="utf-8"), 'service_tier = "default"')
+        agents = {w.agentBox.itemData(i) for i in range(w.agentBox.count())}
+        self.assertEqual(agents, set(settings_win.cli_agents.CLI_AGENTS))
+        for aid in agents - {"codex"}:
+            w._select_cli_agent(aid)
+            self.assertFalse(w.codexSpeedRow.isVisible())
+        w._select_cli_agent("codex")
+        self.assertTrue(w.codexSpeedRow.isVisible())
+        self.assertTrue(buttons["fast"].isChecked())
+        w._switch_conn_mode("api")
+        self.assertFalse(w.codexSpeedRow.isVisible())
+        self.assertEqual(self.env, {})
+
+    def test_old_codex_settings_are_initialized_once_without_touching_other_settings(self):
+        base = {"connection_mode": "cli", "cli_agent": "codex", "other": 7}
+        cfg = self.cfg.with_suffix(".toml")
+        for old, expected in ((None, "fast"), ("follow", "fast"), ("standard", "standard"), ("fast", "fast")):
+            with self.subTest(old=old):
+                cfg.write_text('service_tier = "fast"', encoding="utf-8")
+                self.cfg.write_text(json.dumps({**base, **({"codex_speed": old} if old else {})}), encoding="utf-8")
+                settings.initialize_codex_speed()
+                cfg.write_text('service_tier = "default"', encoding="utf-8")
+                settings.initialize_codex_speed()
+                self.assertEqual(json.loads(self.cfg.read_text(encoding="utf-8")), {**base, "codex_speed": expected})
+        self.cfg.write_text(json.dumps({**base, "cli_agent": "gemini"}), encoding="utf-8")
+        settings.initialize_codex_speed()
+        self.assertNotIn("codex_speed", json.loads(self.cfg.read_text(encoding="utf-8")))
+
     def test_clean_profile_and_official_key_links(self):
         self.assertFalse(settings.has_jev_key() or settings.has_llm_key() or settings.use_jev())
         w = self.window()
@@ -64,6 +114,212 @@ class KeySetupTests(unittest.TestCase):
         self.browser.return_value = False
         w.jev.createKey.click()
         self.assertIn(url, w.jev.status.text())
+
+    def test_google_clis_keep_separate_models_and_ignore_old_connection_result(self):
+        self.cfg.write_text(json.dumps({"connection_mode": "cli", "cli_agent": "codex",
+                                        "cli_model": "example-codex", "codex_speed": "fast"}), encoding="utf-8")
+        w = self.window()
+        agents = [{"id": aid, "name": spec.name, "installed": True, "logged_in": True}
+                  for aid, spec in settings_win.cli_agents.CLI_AGENTS.items()]
+        w._apply_cli_statuses(agents)
+        w._select_cli_agent("antigravity")
+        self.assertEqual(w.cliModelEdit.text(), "")
+        self.assertFalse(w.codexSpeedRow.isVisible())
+        self.assertFalse(w.momentsVisionSwitch.isEnabled())
+        w.cliModelEdit.setText("example-agy")
+        w.saveButton.click()
+        self.assertEqual(settings.cli_model(), "example-agy")
+        self.assertTrue(settings.moments_vision())
+        self.assertFalse(w.has_pending_edits())
+        w._tested_model = "example-agy"
+        w._select_cli_agent("gemini")
+        w._on_cli_test_done("antigravity", True, "过时的结果")
+        self.assertNotIn("过时", w.cliStatusLabel.text())
+        self.assertEqual(settings.cli_agent(), "gemini")
+        self.assertEqual(settings.cli_model(), "")
+        self.assertEqual(w.momentsVisionSwitch.isEnabled(), settings_win.cli_agents.supports_vision("gemini"))
+        w._select_cli_agent("codex")
+        self.assertEqual(w.cliModelEdit.text(), "example-codex")
+        self.assertTrue(w.codexSpeedButtons["fast"].isChecked())
+        self.assertEqual(settings.cli_model("antigravity"), "example-agy")
+
+    def test_antigravity_setup_flow_keeps_current_provider_until_ready(self):
+        settings.save(connection_mode_text="cli", cli_agent_text="codex")
+        w = self.window()
+        agy = dict(id="antigravity", name="Antigravity CLI", installed=False, logged_in=False)
+        states = [dict(id="codex", name="Codex CLI", installed=True, logged_in=True), agy]
+        w._apply_cli_statuses(states)
+        w._select_cli_agent("antigravity")
+        self.assertTrue(w.cliInstallBtn.isVisible())
+        self.assertFalse(w.cliLoginBtn.isVisible())
+        w.cliInstallBtn.click()
+        self.assertEqual(self.browser.call_args.args[0].host(), "antigravity.google")
+        agy.update(installed=True, auth_state="unverified")
+        w._apply_cli_statuses(states, auto_link=True)
+        self.assertEqual(w.cliBadgeLbl.text(), "待验证")
+        self.assertEqual(w.agentBox.currentData(), "antigravity")
+        self.assertEqual(settings.cli_agent(), "codex")
+        self.assertTrue(w.cliLoginBtn.isVisible() and w.cliTestBtn.isVisible())
+        with patch.object(settings_win.cli_agents, "launch_login_terminal", return_value=(True, "登录")) as login:
+            w.cliLoginBtn.click()
+            login.assert_called_once_with("antigravity")
+        agy.update(auth_state="signed_in", logged_in=True)
+        w._apply_cli_statuses(states, auto_link=True)
+        self.assertEqual(settings.cli_agent(), "antigravity")
+        self.assertFalse(w.cliInstallBtn.isVisible())
+        self.assertFalse(w.codexSpeedRow.isVisible())
+
+    def test_unsupported_switches_do_not_overwrite_existing_preferences(self):
+        settings.save(connection_mode_text="cli", cli_agent_text="codex", thinking_on=True, moments_vision_on=True)
+        w = self.window()
+        agents = [{"id": aid, "name": spec.name, "installed": True, "logged_in": True}
+                  for aid, spec in settings_win.cli_agents.CLI_AGENTS.items()]
+        w._apply_cli_statuses(agents)
+        for aid in settings_win.cli_agents.CLI_AGENTS:
+            with self.subTest(agent=aid):
+                w._select_cli_agent(aid)
+                for switch, supported in (
+                    (w.thinkingSwitch, settings_win.cli_agents.supports_thinking(aid)),
+                    (w.momentsVisionSwitch, settings_win.cli_agents.supports_vision(aid)),
+                ):
+                    self.assertEqual(switch.isEnabled(), supported)
+                    self.assertEqual(switch.isChecked(), supported)
+                    if not supported:
+                        switch.click()
+                        self.assertFalse(switch.isChecked())
+                w.styleEdit.setText("示例 " + aid)
+                w.saveButton.click()
+                self.assertTrue(settings.thinking() and settings.moments_vision())
+        w._select_cli_agent("codex")
+        self.assertTrue(w.momentsVisionSwitch.isChecked() and w.thinkingSwitch.isChecked())
+
+    def test_api_support_follows_saved_source_for_vision(self):
+        settings.save(connection_mode_text="api", draft_provider_text="deepseek", thinking_on=True)
+        w = self.window()
+        self.assertFalse(w.momentsVisionSwitch.isEnabled())
+        self.assertIn("DeepSeek", w.visionNote.text())
+        self.assertTrue(w.thinkingSwitch.isChecked())
+        w.draft.providerBox.setCurrentIndex(w.draft.ids.index("custom_openai"))
+        self.assertFalse(w.thinkingSwitch.isEnabled())
+        self.assertFalse(w.momentsVisionSwitch.isEnabled())
+        w.baseEdit.setText("https://example.invalid")
+        w.draft.modelBox.setCurrentText("fiction")
+        w.draft.keyEdit.setText("fake")
+        w.saveButton.click()
+        self.assertTrue(w.momentsVisionSwitch.isEnabled())
+        self.assertTrue(settings.thinking())
+
+    def test_at_prefix_survives_a_new_window_and_target_toggle(self):
+        settings.save(reply_target_on=True)
+        w = self.window()
+        self.assertTrue(w.atCheck.isChecked())
+        w.atCheck.click()
+        self.assertFalse(settings.at_prefix())
+        w.targetSwitch.click()
+        rebuilt = self.window()
+        self.assertFalse(rebuilt.atCheck.isEnabled())
+        rebuilt.targetSwitch.click()
+        self.assertFalse(rebuilt.atCheck.isChecked())
+        rebuilt.atCheck.click()
+        self.assertTrue(settings.at_prefix())
+
+    def test_cli_test_requires_expected_reply_before_switching(self):
+        settings.save(connection_mode_text="cli", cli_agent_text="codex", thinking_on=True)
+        w = self.window()
+        w._apply_cli_statuses([
+            dict(id="codex", name="Codex CLI", installed=True, logged_in=True),
+            dict(id="antigravity", name="Antigravity CLI", installed=True, logged_in=False, auth_state="unverified")
+        ])
+        self.assertIn("凭据", w.cliBadgeLbl.text())
+        w._select_cli_agent("antigravity")
+        with patch.object(settings_win.threading, "Thread", side_effect=lambda target, daemon: Mock(start=target)), \
+             patch.object(settings_win.cli_agents, "chat", side_effect=["please log in", '["连接成功"]']) as send:
+            w.cliTestBtn.click()
+            self.assertEqual(settings.cli_agent(), "codex")
+            self.assertIn("未收到", w.cliStatusLabel.text())
+            self.assertTrue(send.call_args.kwargs["thinking"])
+            self.assertEqual(send.call_args.args[2], ["测试连接"])
+            w.cliTestBtn.click()
+            self.assertEqual(settings.cli_agent(), "antigravity")
+            self.assertIn("已登录", w.cliBadgeLbl.text())
+
+    def test_unsaved_directory_opens_selection_without_applying_it(self):
+        w = self.window()
+        path = self.cfg.parent
+        saved = settings.collected_dir()
+        w.dirEdit.setText(str(path))
+        w._open_selected_dir()
+        self.assertEqual(Path(self.browser.call_args.args[0].toLocalFile()), path)
+        w.dirEdit.setText(str(path / "missing"))
+        w._open_selected_dir()
+        self.browser.assert_called_once()
+        w.owner._open_collected_dir.assert_not_called()
+        self.assertEqual(settings.collected_dir(), saved)
+
+    def test_invalid_repo_cannot_silently_disable_updates(self):
+        w = self.window()
+        saved = settings.update_repo()
+        for bad in ("", "https://example.invalid/repo", "../repo"):
+            w.repoEdit.setText(bad)
+            w.saveButton.click()
+            self.assertEqual(settings.update_repo(), saved)
+            self.assertTrue(w.has_pending_edits())
+        w.repoEdit.setText("example/companion")
+        w.saveButton.click()
+        self.assertEqual(settings.update_repo(), "example/companion")
+
+    def test_editing_and_immediate_actions_do_not_overwrite_each_other(self):
+        settings.save(connection_mode_text="cli", cli_agent_text="codex")
+        w = self.window()
+        self.assertFalse(w.has_pending_edits())
+        w.targetSwitch.click()
+        self.assertEqual(w.targetSwitch.isChecked(), w.atCheck.isEnabled())
+        self.assertFalse(w.has_pending_edits())
+        w.styleEdit.setText("简短")
+        self.assertTrue(w.has_pending_edits())
+        w.revertButton.click()
+        self.assertTrue(settings.reply_target())
+        self.assertEqual(w.styleEdit.text(), "")
+        self.assertFalse(w.has_pending_edits())
+        w._select_tab(0)
+        self.assertFalse(w.feed.isVisible())
+        w.ocrButton.click()
+        self.assertTrue(w.feed.isVisible())
+
+    def test_unsaved_changes_close_choices_and_unconfigured_provider(self):
+        w = self.window()
+        w.styleEdit.setText("只说重点")
+
+        def choose(role):
+            box = self.app.activeModalWidget()
+            for button in box.buttons():
+                if box.buttonRole(button) == role:
+                    button.click()
+                    return
+            box.reject()
+
+        for role in (QMessageBox.RejectRole, QMessageBox.AcceptRole):
+            QTimer.singleShot(0, lambda: choose(role))
+            w.close()
+            if role == QMessageBox.RejectRole:
+                self.assertTrue(w.isVisible())
+                self.assertEqual(settings.style(), "")
+                self.assertTrue(w.has_pending_edits())
+        self.assertFalse(w.isVisible())
+        self.assertEqual(settings.style(), "只说重点")
+        self.assertFalse(settings.has_llm_key())
+
+    def test_antigravity_unavailable_does_not_prevent_other_settings(self):
+        settings.save(connection_mode_text="cli", cli_agent_text="codex", cli_model_text="test")
+        w = self.window()
+        w._apply_cli_statuses([dict(id="antigravity", installed=False, logged_in=False)])
+        w._select_cli_agent("antigravity")
+        self.assertFalse(w.has_pending_edits())
+        w.styleEdit.setText("自然")
+        w.saveButton.click()
+        self.assertEqual(settings.style(), "自然")
+        self.assertEqual(settings.cli_agent(), "codex")
+        self.assertEqual(settings.cli_model(), "test")
 
     def test_save_reopen_and_switch_only_use_matching_provider(self):
         w = self.window()

@@ -1,20 +1,22 @@
 # -*- coding: utf-8 -*-
-"""Per-chat-app profile: which window to capture, which OCR engine, which bubble is mine.
-
-Everything that used to be hard-coded for WeChat lives here, so adding an app is one entry.
-The pixel rules stay where they were proven (see ocr.who_said); this file only names them.
-"""
+"""聊天软件标识、会话命名和气泡颜色。窗口布局另由 capture 和 desktop_chat 识别。"""
 from __future__ import annotations
 
 from dataclasses import dataclass
 from typing import Callable
 
 import numpy as np
+import re
 
 
 def _wechat_me(bg: np.ndarray) -> bool:
     """WeChat's own bubble is green: G clearly above both R and B."""
     return bool(bg[1] > bg[0] + 40 and bg[1] > bg[2] + 40)
+
+
+def _blue_bubble(bg: np.ndarray) -> bool:
+    r, g, b = map(int, bg)
+    return b - r >= 15 and b - g >= 6 and g > r
 
 
 def _kakao_me(bg: np.ndarray) -> bool:
@@ -55,8 +57,48 @@ WECHAT = ChatApp("wechat", "微信", ("weixin.exe", "wechat.exe"), "微信", (),
 KAKAOTALK = ChatApp("kakaotalk", "카카오톡", ("kakaotalk.exe",), "", ("카카오톡", ""),
                     "windows", " ", _kakao_me, _kakao_notice_rows)
 
-APPS = {a.key: a for a in (WECHAT, KAKAOTALK)}
+QQ = ChatApp("qq", "QQ", ("qq.exe",), "QQ", ("",), "rapidocr", "", _blue_bubble)
+FEISHU = ChatApp("feishu", "飞书", ("feishu.exe",), "飞书", ("",), "rapidocr", "", _blue_bubble)
+APPS = {a.key: a for a in (WECHAT, KAKAOTALK, QQ, FEISHU)}
 DEFAULT = WECHAT
+DESKTOP_CHATS = frozenset(("qq", "feishu"))
+_PREFIX = {"qq": "【QQ】", "feishu": "【飞书】", "kakaotalk": "【KakaoTalk】"}
+_ACCOUNT = re.compile(r"^【(QQ|飞书)·([\w-]{1,20})】")
+
+
+def account_scope(key: str, label: str = "") -> str:
+    """可选本机账号标记，不从客户端读取账号。"""
+    if not label:
+        return key
+    if key not in DESKTOP_CHATS or not re.fullmatch(r"[\w-]{1,20}", label):
+        raise ValueError("标记限 20 个字，可用中英文、数字、下划线或短横线")
+    return key + ":" + label.lower()
+
+
+def split_title(title: str) -> tuple[str, str]:
+    text = (title or "").strip()
+    account = _ACCOUNT.match(text)
+    if account:
+        key = "qq" if account[1] == "QQ" else "feishu"
+        return account_scope(key, account[2]), text[account.end():].strip()
+    for key, prefix in _PREFIX.items():
+        if text.startswith(prefix):
+            return key, text[len(prefix):].strip()
+    return "wechat", text.removeprefix("【微信】")
+
+
+def scoped_title(app_key: str, title: str) -> str:
+    text = (title or "").strip()
+    if not text:
+        return ""
+    if app_key == "wechat":
+        # 旧微信会话沿用原键；给恰好以平台标签起名的联系人转义。
+        return ("【微信】" + text if _ACCOUNT.match(text) or text.startswith((*_PREFIX.values(), "【微信】")) else text)
+    key, _, label = app_key.partition(":")
+    if label:
+        account_scope(key, label)
+        return f"【{APPS[key].label}·{label}】{text}"
+    return _PREFIX[app_key] + text
 
 
 def by_exe(exe: str) -> ChatApp | None:

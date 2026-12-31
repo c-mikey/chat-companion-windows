@@ -7,11 +7,12 @@ from contextlib import ExitStack
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import QPoint, Qt, QTimer
+from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QLineEdit, QMessageBox
 
 from app import persona, settings, settings_win
-from core import jev_client, providers
+from core import engine, jev_client, providers
 
 
 class KeySetupTests(unittest.TestCase):
@@ -367,6 +368,115 @@ class KeySetupTests(unittest.TestCase):
             for slot, provider in ((providers.JEV_ENV, "typesafe"), (providers.LLM_ENV, "openai")):
                 with self.assertRaises(jev_client.JevError):
                     jev_client._api_key(slot, provider)
+
+    def _pick_model(self, w, group, row):
+        box = group.modelBox
+        w.stack.currentWidget().ensureWidgetVisible(box)
+        view = box.view()
+        view.window().setAttribute(Qt.WA_DontShowOnScreen)
+        self.app.processEvents()
+        # 点绘制出的箭头，不能用 showPopup 或 setCurrentIndex 绕开实际点击区。
+        point = QPoint(box.width() - 14, box.height() // 2)
+        self.assertFalse(box.lineEdit().geometry().contains(point))
+        QTest.mouseClick(box, Qt.LeftButton, pos=point)
+        self.app.processEvents()
+        self.assertTrue(view.isVisible())
+        # Qt 刚打开菜单时会屏蔽首次鼠标释放。
+        QTest.qWait(QApplication.doubleClickInterval() + 50)
+        pos = view.visualRect(box.model().index(row, 0)).center()
+        QTest.mouseMove(view.viewport(), pos)
+        QTest.mouseClick(view.viewport(), Qt.LeftButton, pos=pos)
+        self.app.processEvents()
+        self.assertFalse(view.isVisible())
+        self.assertEqual(box.currentText(), box.itemText(row))
+
+    def test_openrouter_model_click_save_reopen_and_request(self):
+        self.env[providers.JEV_ENV] = "fake-or"
+        settings.save(connection_mode_text="cli", cli_agent_text="codex", use_jev_on=True)
+        w = self.window()
+        g = w.jev
+        alias = "~typesafe/jev-latest"
+        fixed = "typesafe/jev-1.13"
+        self.list_models.assert_not_called()
+        self.assertEqual(g.modelBox.count(), 2)
+        self.list_models.return_value = [alias, fixed]
+        w._list_models(g, g.revision, "openrouter", "fake-or", None)
+        self.assertIn("密钥验证通过", g.status.text())
+        self.assertEqual(g.modelBox.currentText(), fixed)
+        self.assertFalse(w.has_pending_edits())
+        self._pick_model(w, g, 0)
+        self.assertTrue(w.has_pending_edits())
+        self.assertEqual(g.modelBox.currentText(), alias)
+        self.assertEqual(settings.jev_model(), fixed)
+        self.assertEqual(w.jevStateChip.text(), "待保存")
+        w.saveButton.click()
+        self.assertFalse(w.has_pending_edits())
+        self.assertEqual(settings.jev_model(), alias)
+        self.assertEqual(g.modelBox.count(), 2)
+        reopened = self.window()
+        self.assertEqual(reopened.jev.modelBox.currentText(), alias)
+        self.assertEqual(reopened.jev.modelBox.findText(fixed), 1)
+        self.assertEqual(reopened.jev.fetchButton.text(), "验证密钥")
+        self.list_models.assert_called_once()
+        with patch.dict(os.environ, self.env, clear=True), \
+             patch.object(engine, "draft_candidates", return_value=["好", "可以", "几点"]), \
+             patch.object(jev_client.urllib.request, "urlopen") as send:
+            send.return_value.__enter__.return_value.read.return_value = b'{"answers": {}}'
+            engine.analyze([("her", "明天见？")], "friends", on_partial=lambda _: None,
+                           jev_provider=settings.jev_provider(), jev_model=settings.jev_model())
+            self.assertEqual([json.loads(call.args[0].data)["model"] for call in send.call_args_list],
+                             [alias, alias])  # 情绪判断和候选排序
+
+    def test_api_model_dropdown_preserves_manual_entry_and_clears_stale_options(self):
+        self.env[providers.LLM_ENV] = "fake-llm"
+        settings.save(connection_mode_text="api", draft_provider_text="deepseek", draft_model_text="custom-id")
+        w = self.window()
+        w.apply_theme("dark")
+        g = w.draft
+        w._models_fetched(g, g.revision, ["model-a", "model-b"], "")
+        self.assertEqual(g.modelBox.currentText(), "custom-id")
+        self.assertFalse(w.has_pending_edits())
+        self._pick_model(w, g, 0)
+        self.assertEqual(g.modelBox.currentText(), "model-a")
+        w.saveButton.click()
+        self.assertEqual(settings.draft_model(), "model-a")
+        self.assertEqual(g.modelBox.count(), 2)
+        g.keyEdit.setText("fake-new")
+        self.assertEqual(g.modelBox.count(), 0)
+        self.assertEqual(g.modelBox.currentText(), "model-a")
+        g.modelBox.lineEdit().selectAll()
+        QTest.keyClicks(g.modelBox.lineEdit(), "manual-id")
+        w.saveButton.click()
+        self.assertEqual(settings.draft_model(), "manual-id")
+
+    def test_model_options_follow_provider_and_ignore_late_response(self):
+        w = self.window()
+        g = w.jev
+        w.jevEnableSwitch.setChecked(True)
+        g.providerBox.setCurrentIndex(g.ids.index("typesafe"))
+        self.assertEqual(g.fetchButton.text(), "获取模型")
+        self.assertEqual(g.modelBox.count(), 0)
+        g.keyEdit.setText("fake-ts")
+        self.list_models.return_value = ["jev-latest", "jev-other"]
+        w._list_models(g, g.revision, "typesafe", "fake-ts", None)
+        self.assertEqual(g.modelBox.count(), 2)
+        self.assertEqual(g.modelBox.currentText(), "jev-latest")
+        revision = g.revision
+        g.providerBox.setCurrentIndex(g.ids.index("openrouter"))
+        self.assertEqual(g.fetchButton.text(), "验证密钥")
+        self.assertEqual(g.modelBox.findText("jev-other"), -1)
+        self.assertEqual(g.modelBox.count(), 2)
+        g.keyEdit.setText("fake-or")
+        with patch.object(settings_win.threading, "Thread"):
+            g.fetchButton.click()
+        self.assertFalse(g.fetchButton.isEnabled())
+        w._models_fetched(g, revision, ["old"], "")
+        self.assertFalse(g.fetchButton.isEnabled())
+        self.assertEqual(g.modelBox.findText("old"), -1)
+        w._models_fetched(g, g.revision, [], "密钥被拒")
+        self.assertTrue(g.fetchButton.isEnabled())
+        self.assertEqual(g.modelBox.count(), 2)
+        self.assertIn("密钥被拒", g.status.text())
 
     def test_key_error_redaction_and_late_results(self):
         w = self.window()

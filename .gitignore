@@ -10,6 +10,7 @@ venv/
 config.json
 config.json.*.tmp
 persona.json
+persona.*.json
 # 根目录下的临时截图（docs/ 里的照常提交）
 /*.png
 wechat_probe.png

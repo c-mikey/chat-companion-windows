@@ -11,7 +11,10 @@ hiddenimports = [
     # 父进程这边 engine 也是运行时才走到，一并钉死，别指望静态分析都能扫出来
     "app.worker", "app.capture", "app.chatapps", "app.moments", "app.ocr", "app.ocr_windows",
     "app.fill", "app.overlay", "app.settings", "app.settings_win",
+    "app.host_selection", "app.desktop_chat", "win32gui", "win32process",
     "app.collector", "app.persona", "app.single_instance", "app.window_track",
+    "app.history_files", "app.history_resume", "app.title_icons", "app.bubbles",
+    "app.time_labels", "app.timeline", "app.log_order",
     "app.i18n", "app.version", "app.update", "app.debugwin",
     "core.engine", "core.draft", "core.jev_client", "core.questions",
     "core.providers", "core.llm", "core.cli_agents",

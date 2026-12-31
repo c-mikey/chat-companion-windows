@@ -24,6 +24,8 @@ except ImportError:
                            OPENROUTER_DECISIONS, OPENROUTER_KEY_URL, TYPESAFE_BASE)
 
 MAX_RETRIES = 3
+# Decisions 模型不在通用模型目录。设置页可离线选预设，密钥由用户另行验证。
+OPENROUTER_MODELS = ("~typesafe/jev-latest", JEV_PROVIDERS["openrouter"].default)
 
 
 class JevError(Exception):
@@ -197,12 +199,12 @@ def _check_openrouter_key(key: str, timeout: float) -> None:
             resp.read()
     except urllib.error.HTTPError as exc:
         hint = {401: "密钥被拒", 403: "没有权限"}.get(exc.code, _error_body(exc)[:200])
-        raise JevError(f"取模型列表 HTTP {exc.code}: {hint}") from None
+        raise JevError(f"密钥验证失败 HTTP {exc.code}: {hint}") from None
     except (TimeoutError, socket.timeout):
-        raise JevError(f"取模型列表请求超时（{timeout}s）") from None
+        raise JevError(f"密钥验证超时（{timeout}s）") from None
     except urllib.error.URLError as exc:
         raise JevError(
-            f"取模型列表失败: {redact_secrets(getattr(exc, 'reason', exc))}") from None
+            f"密钥验证失败: {redact_secrets(getattr(exc, 'reason', exc))}") from None
 
 
 def list_models(provider: str, key: str, timeout: float = 10) -> list[str]:
@@ -220,7 +222,7 @@ def list_models(provider: str, key: str, timeout: float = 10) -> list[str]:
     # （也没有列它的专用端点），列表按官方模型页写死，别名列排最前（永远指向最新版）。
     # key 对不对由探测兜着，别让坏密钥等到第一次判断才暴露。
     _check_openrouter_key(key, timeout)
-    return ["~typesafe/jev-latest", "typesafe/jev-1.13"]
+    return list(OPENROUTER_MODELS)
 
 
 if __name__ == "__main__":

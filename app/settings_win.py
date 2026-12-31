@@ -9,7 +9,7 @@ import threading
 from html import escape
 from types import SimpleNamespace
 
-from PySide6.QtCore import QEasingCurve, QVariantAnimation, QObject, QPointF, QRectF, QSize, QSortFilterProxyModel, QStringListModel, Qt, QTimer, QUrl, Signal
+from PySide6.QtCore import QEasingCurve, QVariantAnimation, QObject, QPointF, QRectF, QSignalBlocker, QSize, QSortFilterProxyModel, QStringListModel, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import (
     QColor, QDesktopServices, QFont, QIcon, QKeySequence, QShortcut, QLinearGradient, QPainter, QPainterPath, QPen, QTextLayout, QTransform,
 )
@@ -20,14 +20,15 @@ from PySide6.QtWidgets import (
 )
 from qfluentwidgets import FluentIcon
 
-from app import collector, persona, settings, update, window_track
+from app import chatapps, collector, persona, settings, update, window_track
 from app.i18n import T
-from app.rail_shape import rail_outline
+from app.rail_shape import frame_outline, rail_outline
 from app.version import VERSION
 from core import cli_agents, draft, jev_client, llm, providers
 
 _LOG_LINES = 300
 _RELATIONSHIPS = list(settings.RELATIONSHIP_PRESETS) + [("自定义", None)]
+_CHAT_APP_NAMES = (("wechat", "微信"), ("qq", "QQ"), ("feishu", "飞书"), ("kakaotalk", "KakaoTalk"))
 
 _APPLE = {
     "light": {
@@ -304,13 +305,7 @@ class _AppearanceCard(QPushButton):
         transform.translate(mini.right(), mini.top() + 12)
         transform.scale(scale, scale)
         transform.translate(-bounds.left(), -bounds.top())
-        path = transform.map(ear)
-        x, y = mini.left(), mini.top()
-        right, bottom = mini.right() - 10, mini.bottom() - 10
-        for cx, cy, angle in ((right, bottom, 0), (x, bottom, -90), (x, y, 180), (right, y, 90)):
-            path.arcTo(QRectF(cx, cy, 10, 10), angle, -90)
-        path.closeSubpath()
-        return path
+        return frame_outline(mini, transform.map(ear), radius=5)
 
     def _draw_mini_scene(self, p: QPainter, thumb: QRectF, dark: bool):
         # 主题预览在任意显示比例下保持矢量边缘。
@@ -428,9 +423,16 @@ class _ChoiceBox(QComboBox):
 
     def paintEvent(self, event):
         super().paintEvent(event)
+        if self.isEditable() and not self.count():
+            return
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
-        x, y = self.width() - 14, self.height() / 2
+        x, y = self.width() - (22 if self.isEditable() else 14), self.height() / 2
+        if self.isEditable():
+            divider = self.palette().text().color()
+            divider.setAlpha(46)
+            p.setPen(QPen(divider, 1))
+            p.drawLine(QPointF(x - 22, 7), QPointF(x - 22, self.height() - 7))
         p.setPen(QPen(self.palette().text().color(), 1.4, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
         for d in (-1, 1):
             p.drawLine(QPointF(x - 3, y + d * 2), QPointF(x, y + d * 5))
@@ -556,6 +558,109 @@ class _ChatHeading(QLabel):
         self.setText(self.fontMetrics().elidedText(self._title, Qt.ElideRight, self.contentsRect().width()))
 
 
+class _ChatAppSettings(QDialog):
+    def __init__(self, window):
+        super().__init__(window)
+        self.window_owner = window
+        self.setObjectName("chatAppSettings")
+        self.setWindowTitle("聊天软件")
+        self.setFixedWidth(398)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(20, 18, 20, 18)
+        layout.setSpacing(12)
+
+        hint = window._make_lbl("挂耳跟随前台聊天窗口。请仅在允许截屏的会话中使用。", "rowSub")
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
+
+        group = _GroupCard(self)
+        self.switches = {}
+        self.accounts = {}
+        for key, label in _CHAT_APP_NAMES:
+            toggle = window._new_toggle(group)
+            toggle.checkedChanged.connect(lambda on, app_key=key: self._set_enabled(app_key, on))
+            self.switches[key] = toggle
+            control = toggle
+            if key in chatapps.DESKTOP_CHATS:
+                control = QWidget()
+                row = QHBoxLayout(control)
+                row.setContentsMargins(0, 0, 0, 0)
+                row.setSpacing(12)
+                edit = QLineEdit()
+                edit.setObjectName("appleInput")
+                edit.setAccessibleName(f"{label} 账号标记")
+                edit.setPlaceholderText("账号标记（可选）")
+                edit.setFixedSize(152, 30)
+                edit.returnPressed.connect(lambda app_key=key: self._account_edited(app_key))
+                self.accounts[key] = edit
+                row.addWidget(edit)
+                row.addWidget(toggle)
+            group.add_kv_row(label, control, padding=(16, 2, 16, 2))
+        layout.addWidget(group)
+        note = window._make_lbl("单账号可留空。切换账号时，请手动更换标记，以便分开保存设置和记录。", "rowSub")
+        note.setWordWrap(True)
+        layout.addWidget(note)
+
+        actions = QHBoxLayout()
+        self.feedback = window._make_lbl("开关立即生效，点完成保存标记。", "rowSub")
+        self.feedback.setWordWrap(True)
+        actions.addWidget(self.feedback, 1)
+        done = window._button("完成", self.accept)
+        done.setMinimumSize(74, 44)
+        actions.addWidget(done)
+        layout.addLayout(actions)
+
+    def open(self):
+        for key, edit in self.accounts.items():
+            edit.setText(settings.app_scope(key).partition(":")[2])
+        self._show_enabled(settings.enabled_apps())
+        self._show_feedback("开关立即生效，点完成保存标记。")
+        window_track.set_native_dark_titlebar(int(self.winId()), self.window_owner._theme == "dark")
+        super().open()
+
+    def accept(self):
+        if all(self._account_edited(key) for key in self.accounts):
+            super().accept()
+
+    def _account_edited(self, key):
+        edit = self.accounts[key]
+        previous = settings.app_scope(key).partition(":")[2]
+        if edit.text() == previous:
+            return True
+        try:
+            settings.set_account_label(key, edit.text())
+        except (ValueError, OSError):
+            edit.setFocus()
+            self._show_feedback("未保存。标记限 20 个字，请使用文字、数字、下划线或短横线。", True)
+            return False
+        edit.setText(settings.app_scope(key).partition(":")[2])
+        self._show_feedback("账号标记已保存。")
+        return True
+
+    def _show_enabled(self, enabled: set[str]):
+        for key, toggle in self.switches.items():
+            self.window_owner._set_toggle_quiet(toggle, key in enabled)
+        self.window_owner._show_chat_app_summary(enabled)
+
+    def _show_feedback(self, message: str, error: bool = False):
+        color = _APPLE[self.window_owner._theme]["red" if error else "text_sec"]
+        self.feedback.setStyleSheet(f"color: {color};")
+        self.feedback.setText(message)
+
+    def _set_enabled(self, key: str, on: bool):
+        if on and key in self.accounts and not self._account_edited(key):
+            self._show_enabled(settings.enabled_apps())
+            return
+        try:
+            enabled = settings.set_app_enabled(key, on)
+        except (OSError, ValueError):
+            self._show_enabled(settings.enabled_apps())
+            self._show_feedback("无法保存，请检查设置文件是否可写。", error=True)
+            return
+        self._show_enabled(enabled)
+        self._show_feedback("开关立即生效，点完成保存标记。")
+
+
 class _NameCorrection(QDialog):
     """编辑打开时的会话，即使用户随后切换了聊天窗口。"""
 
@@ -563,6 +668,7 @@ class _NameCorrection(QDialog):
         super().__init__(window)
         self.window_owner = window
         self.original = name
+        self.app_key, self.original_name = chatapps.split_title(name)
         self.setAttribute(Qt.WA_DeleteOnClose)
         self.setWindowTitle("更正会话名称")
         self.setObjectName("nameCorrection")
@@ -576,7 +682,7 @@ class _NameCorrection(QDialog):
         label.setText(label.fontMetrics().elidedText("原名称  " + name, Qt.ElideMiddle, 352))
         label.setToolTip(f"<qt>{escape(name)}</qt>")
         layout.addWidget(label)
-        self.nameEdit = QLineEdit(name, self)
+        self.nameEdit = QLineEdit(self.original_name, self)
         self.nameEdit.setObjectName("appleInput")
         self.nameEdit.setAccessibleName("正确的会话名称")
         self.nameEdit.setPlaceholderText("输入正确的会话名称")
@@ -616,28 +722,28 @@ class _NameCorrection(QDialog):
     def _edited(self):
         self.merging = False
         name = self.nameEdit.text().strip()
-        self.confirm.setEnabled(bool(name) and name != self.original)
+        self.confirm.setEnabled(bool(name) and name != self.original_name)
         self.confirm.setText("保存更正")
         self.confirm.setDefault(True)
-        self._note("Jev 会记住这个名字。微信备注和已有聊天记录保持不变。", "text_sec")
+        self._note("当前同步目录中的聊天记录会一起改名。以后识别到原名称，也会续写到新文件。", "text_sec")
 
     def accept(self):
         if not self.confirm.isEnabled():
             return
         try:
-            target = self.window_owner.owner.correct_chat_name(
-                self.original, self.nameEdit.text().strip(), merge=self.merging)
+            corrected = chatapps.scoped_title(self.app_key, self.nameEdit.text().strip())
+            target = self.window_owner.owner.correct_chat_name(self.original, corrected, merge=self.merging)
         except settings.ChatNameConflict:
             self.merging = True
             self.confirm.setDefault(False)
             self.confirm.setText("确认合并")
-            self._note("已有同名会话。合并后优先保留该名称下的同步、伴聊和关系设置，未设置的沿用原会话。", "text")
+            self._note("已有同名会话。确认后将按时间合并本地记录，优先保留目标会话的同步、伴聊和关系设置。", "text")
             return
         except ValueError as exc:
             self._note(str(exc), "red")
             return
         except OSError:
-            self._note("无法保存更正，请检查设置文件是否可写。", "red")
+            self._note("无法保存更正，请检查聊天记录是否被占用、同步目录和设置文件是否可写。", "red")
             return
         self.window_owner._name_corrected(target, self.merging)
         super().accept()
@@ -737,7 +843,8 @@ class _ChatTag(QStyledItemDelegate):
         painter.setBrush(tint)
         painter.drawEllipse(avatar)
         painter.setPen(ink)
-        initial = next((c for c in name if c.isalnum()), name[0])
+        display = chatapps.split_title(name)[1] or name
+        initial = next((c for c in display if c.isalnum()), display[0])
         painter.drawText(avatar, Qt.AlignCenter, initial.upper()[:1])
 
         text = tag.adjusted(self.TEXT_LEFT, 0, -self.TEXT_RIGHT, 0)
@@ -1079,6 +1186,22 @@ class SettingsWindow(QWidget):
         lay = QVBoxLayout(page)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(12)
+
+        app_group = _GroupCard(page)
+        self.chatAppsDialog = _ChatAppSettings(self)
+        self.chatAppsButton = QPushButton("聊天软件")
+        self.chatAppsButton.setObjectName("chatListButton")
+        self.chatAppsButton.setCursor(Qt.PointingHandCursor)
+        self.chatAppsButton.setFixedHeight(44)
+        self.chatAppsButton.clicked.connect(self.chatAppsDialog.open)
+        more = QHBoxLayout(self.chatAppsButton)
+        more.setContentsMargins(0, 0, 12, 0)
+        more.addStretch()
+        self.chatAppsSummary = self._make_lbl("", "chatListCount")
+        self.chatAppsSummary.setAttribute(Qt.WA_TransparentForMouseEvents)
+        more.addWidget(self.chatAppsSummary)
+        app_group.add_row(self.chatAppsButton, padding=(0, 0, 0, 0))
+        lay.addWidget(app_group)
 
         heading = QHBoxLayout()
         self.curChatLabel = _ChatHeading()
@@ -1837,6 +1960,7 @@ class SettingsWindow(QWidget):
         group.modelBox.setAccessibleName("模型")
         group.modelBox.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
         group.modelBox.setEditable(True)
+        group.modelBox.setInsertPolicy(QComboBox.NoInsert)
         grid.addWidget(group.modelBox, 2, 1, 1, 2)
         group.fetchButton = self._button("获取模型", lambda: self._fetch_models(group))
         group.fetchButton.setProperty("fetchModels", True)
@@ -1867,7 +1991,10 @@ class SettingsWindow(QWidget):
         group.keyEdit.textChanged.connect(lambda: self._key_changed(group))
         group.providerBox.currentIndexChanged.connect(lambda _: self._provider_changed(group))
         group.modelBox.currentTextChanged.connect(group.modelBox.setToolTip)
-        group.modelBox.currentTextChanged.connect(lambda _: self._refresh_mode_summaries())
+        if kind == "jev":
+            group.modelBox.currentTextChanged.connect(lambda _: self._apply_jev_toggle_ui(self.jevEnableSwitch.isChecked()))
+        else:
+            group.modelBox.currentTextChanged.connect(lambda _: self._refresh_mode_summaries())
         return group
 
     @staticmethod
@@ -1893,6 +2020,9 @@ class SettingsWindow(QWidget):
 
     def _key_changed(self, group):
         group.revision += 1
+        group.fetchButton.setEnabled(True)
+        if group.modelBox.count() and not self._uses_jev_presets(group):
+            self._populate_models(group, group.modelBox.currentText())
         group.status.hide()
         if group.kind == "jev":
             self._apply_jev_toggle_ui(self.jevEnableSwitch.isChecked())
@@ -1910,14 +2040,10 @@ class SettingsWindow(QWidget):
         provider = self._provider_of(group)
         saved = settings.jev_provider() if group.kind == "jev" else settings.draft_provider()
         stored = settings.jev_model() if group.kind == "jev" else settings.draft_model()
-        group.keyEdit.clear()
-        group.revision += 1
         if group.kind == "draft":
             self.baseEdit.setText(settings.draft_base_url() if provider == saved else "")
-        group.modelBox.clear()
-        group.modelBox.setCurrentText(stored if provider == saved else group.table[provider].default)
-        group.status.setText("")
-        group.status.hide()
+        self._set_group(group, provider, stored if provider == saved else group.table[provider].default,
+                        changed_provider=True)
         self._sync_model_fields()
 
     def _sync_model_fields(self):
@@ -1997,6 +2123,26 @@ class SettingsWindow(QWidget):
         badge.setObjectName("liveChip" if active else "idleChip")
         self._repolish(badge)
 
+    def _uses_jev_presets(self, group):
+        return group.kind == "jev" and self._provider_of(group) == "openrouter"
+
+    def _populate_models(self, group, current, models=None):
+        box = group.modelBox
+        presets = self._uses_jev_presets(group)
+        group.fetchButton.setText("验证密钥" if presets else "获取模型")
+        if models is None:
+            models = jev_client.OPENROUTER_MODELS if presets else ()
+        box.lineEdit().setPlaceholderText("输入模型 ID 或从右侧选择" if models else "输入模型 ID 或获取模型")
+        # clear / addItems 会先后选中空值和首项。保留手填 ID，获取列表本身不算改设置。
+        with QSignalBlocker(box):
+            box.clear()
+            box.addItems(models)
+            box.setCurrentIndex(box.findText(current))
+            if box.currentIndex() < 0:
+                box.setEditText(current)
+            box.lineEdit().setCursorPosition(0)
+        box.setToolTip(current)
+
     def _fetch_models(self, group):
         provider = self._provider_of(group)
         custom = group.kind == "draft" and provider in providers.CUSTOM
@@ -2014,7 +2160,7 @@ class SettingsWindow(QWidget):
             group.status.setText(T("先填 Base URL"))
             group.status.show()
             return
-        group.status.setText(T("获取中…"))
+        group.status.setText("正在验证密钥…" if self._uses_jev_presets(group) else T("获取中…"))
         group.status.show()
         group.fetchButton.setEnabled(False)
         threading.Thread(target=self._list_models, args=(group, group.revision, provider, key, base), daemon=True).start()
@@ -2034,36 +2180,37 @@ class SettingsWindow(QWidget):
         self._fetched.done.emit(group, revision, models, reason)
 
     def _models_fetched(self, group, revision, models, reason):
-        group.fetchButton.setEnabled(True)
         if revision != group.revision:
             return
+        group.fetchButton.setEnabled(True)
         if not models:
             group.status.setText(reason or T("获取失败，检查密钥或网络"))
             group.status.show()
             return
-        current = group.modelBox.currentText().strip()
-        group.modelBox.clear()
-        group.modelBox.addItems(models)
-        if current in models:
-            group.modelBox.setCurrentIndex(models.index(current))
+        if self._uses_jev_presets(group):
+            status = f"密钥验证通过 · {group.modelBox.count()} 个预设可选"
         else:
-            group.modelBox.setCurrentText(current)
-        status = f"共 {len(models)} 个模型"
+            self._populate_models(group, group.modelBox.currentText(), models)
+            status = f"共 {len(models)} 个模型 · 点击模型框右侧箭头选择"
         if group.keyEdit.text().strip():
             status += " · 点击「保存设置」使用新密钥"
         group.status.setText(status)
         group.status.show()
 
-    def _set_group(self, group, provider, model):
+    def _set_group(self, group, provider, model, *, changed_provider=False):
         group.revision += 1
-        group.providerBox.blockSignals(True)
-        group.providerBox.setCurrentIndex(group.ids.index(provider))
-        group.providerBox.blockSignals(False)
-        group.keyEdit.clear()
-        group.modelBox.clear()
-        group.modelBox.setCurrentText(model)
-        if group.modelBox.lineEdit() is not None:
-            group.modelBox.lineEdit().setCursorPosition(0)
+        group.fetchButton.setEnabled(True)
+        # 保存后 load() 仍可继续选择。更换来源、放弃临时密钥或地址时丢弃旧目录。
+        typed = group.keyEdit.text().strip()
+        same_source = (not changed_provider and provider == self._provider_of(group)
+                       and (not typed or typed == self._stored_key(group))
+                       and (provider not in providers.CUSTOM or self.baseEdit.text().strip() == settings.draft_base_url()))
+        with QSignalBlocker(group.providerBox), QSignalBlocker(group.keyEdit):
+            group.providerBox.setCurrentIndex(group.ids.index(provider))
+            group.keyEdit.clear()
+        box = group.modelBox
+        models = [box.itemText(i) for i in range(box.count())] if same_source and box.count() else None
+        self._populate_models(group, model, models)
         group.status.setText("")
         group.status.hide()
 
@@ -2108,7 +2255,8 @@ class SettingsWindow(QWidget):
         self.jevDetailWrap.setVisible(on)
         typed = bool(self.jev.keyEdit.text().strip())
         stored = bool(self._stored_key(self.jev))
-        active = on and stored and not typed and settings.use_jev()
+        active = (on and stored and not typed and settings.use_jev()
+                  and self.jev.modelBox.currentText().strip() == settings.jev_model())
         if not on:
             label = "已关闭"
         elif active:
@@ -2381,7 +2529,7 @@ class SettingsWindow(QWidget):
             f"border: 1px solid {pal['input_border']}; border-radius: 8px; padding: 6px 16px; }}"
             f"QMessageBox QPushButton:default {{ background: {pal['accent']}; color: white; }}"
             f"QMessageBox QPushButton:focus {{ border-color: {pal['seg_focus']}; }}"
-            f"QDialog#nameCorrection {{ background: {pal['canvas']}; }}"
+            f"QDialog#nameCorrection, QDialog#chatAppSettings {{ background: {pal['canvas']}; }}"
             f"QPushButton#correctName {{ background: transparent; border: none; border-radius: 6px; "
             f"color: {pal['accent']}; font-size: 12px; }}"
             f"QPushButton#correctName:hover, QPushButton#correctName:focus {{ background: {pal['accent_soft']}; }}"
@@ -2409,8 +2557,9 @@ class SettingsWindow(QWidget):
             f"border: none; border-radius: 7px; }}"
             f"QPushButton#stepButton:disabled {{ color: {pal['text_sec']}; }}"
             f"QPushButton#stepButton:hover, QPushButton#stepButton:focus {{ background: {pal['accent_soft']}; }}"
-            "QComboBox#appleCombo { padding-right: 24px; }"
-            "QComboBox#appleCombo::drop-down { border: none; width: 0px; }"
+            "QComboBox#appleCombo { padding-right: 4px; }"
+            "QComboBox#appleCombo::drop-down { border: none; width: 28px; }"
+            "QComboBox#appleCombo::drop-down:editable { width: 44px; }"
             "QComboBox#appleCombo::down-arrow { image: none; }"
             "QComboBox#appleCombo QAbstractItemView::item { min-height: 30px; padding: 1px 8px; }"
             f"QComboBox#appleCombo QLineEdit {{ background: transparent; color: {pal['text']}; border: none; }}"
@@ -2483,6 +2632,11 @@ class SettingsWindow(QWidget):
     def _current_conversation(self) -> str:
         return settings.conversation_name(self.owner.current_chat())
 
+    def _show_chat_app_summary(self, enabled: set[str]):
+        summary = f"已开启 {len(enabled)} 个" if enabled else "全部关闭"
+        self.chatAppsSummary.setText(f"{summary}  <span style='font-size:16px'>›</span>")
+        self.chatAppsButton.setAccessibleName(f"聊天软件，{summary}")
+
     def refresh_sync_summary(self):
         chat = self._current_conversation()
         self.curChatLabel.set_chat(chat)
@@ -2504,22 +2658,28 @@ class SettingsWindow(QWidget):
         self._refresh_chat_details()
 
     def refresh_sample_nudge(self, sample_count: int):
-        total = max(sample_count, persona.stats()["samples"])
+        total = max(sample_count, persona.stats(path=persona.path_for_chat(self.owner.current_chat()))["samples"])
         show_nudge = total < 2 and not settings.style().strip()
         self.sampleNudge.setVisible(show_nudge)
         self.styleSubLabel.setVisible(not show_nudge)
 
     def refresh_persona_summary(self):
-        st = persona.stats()
+        title = self.owner.current_chat()
+        st = persona.stats(path=persona.path_for_chat(title))
+        key, _, label = chatapps.split_title(title)[0].partition(":")
+        prefix = dict(_CHAT_APP_NAMES)[key] + (" · " + label if label else "")
         prof = f" · {st['profile']}" if st["profile"] else ""
         self.personaStatusLabel.setText(
-            f"已学习 {st['samples']} 条本人原声 · {st['corrections']} 次人工纠偏{prof}"
+            f"{prefix} · 已学习 {st['samples']} 条本人原声 · {st['corrections']} 次人工纠偏{prof}"
         )
 
     def _clear_persona(self):
+        title = self.owner.current_chat()
+        key, _, label = chatapps.split_title(title)[0].partition(":")
+        scope = dict(_CHAT_APP_NAMES)[key] + (" · " + label if label else "")
         confirm = QMessageBox(self)
         confirm.setWindowTitle("清空口吻学习记录")
-        confirm.setText("清空本地学习的口吻和纠偏记录？此操作无法撤销。")
+        confirm.setText(f"清空「{scope}」本地学习的口吻和纠偏记录？此操作无法撤销。")
         clear = confirm.addButton("清空记录", QMessageBox.DestructiveRole)
         cancel = confirm.addButton("取消", QMessageBox.RejectRole)
         confirm.setDefaultButton(cancel)
@@ -2527,7 +2687,7 @@ class SettingsWindow(QWidget):
         confirm.exec()
         if confirm.clickedButton() != clear:
             return
-        persona.clear()
+        persona.clear(path=persona.path_for_chat(title))
         self.refresh_persona_summary()
         self.refresh_sample_nudge(self.owner._sample_count)
         self._show_feedback("已清空本地口吻学习记录。")
@@ -2579,6 +2739,7 @@ class SettingsWindow(QWidget):
         self._set_toggle_quiet(self.defaultSyncSwitch, settings.default_sync_on())
         self.set_debug_switch(settings.debug_view())
         self._sync_model_fields()
+        self._show_chat_app_summary(settings.enabled_apps())
         self.refresh_sync_summary()
         self.refresh_persona_summary()
         self.refresh_sample_nudge(self.owner._sample_count)

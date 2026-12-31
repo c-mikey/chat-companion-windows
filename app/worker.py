@@ -8,8 +8,9 @@ import traceback
 
 import numpy as np
 
-from app import chatapps, moments, settings
-from app.capture import Capture, chat_area, unminimize
+from app import chatapps, desktop_chat, moments, settings
+from app.capture import Capture, chat_area
+from app.window_track import host_is_shown
 from app.ocr import Reader, _engine as ocr_engine, read_title
 
 
@@ -31,14 +32,45 @@ def _packet(full, area, title, reader, lines):
             "ocr_ms": reader.last_ms if reader else 0, "ts": time.time()}
 
 
-def run(q, hwnd, enabled, debug_on, app_key=None):
+class _HostQueue:
+    """每条事件都携带绑定序号，A → B → A 时也不会接收第一轮 A 的延迟消息。"""
+    def __init__(self, output, generation):
+        self.output = output
+        self.generation = generation
+
+    def put(self, message):
+        self.output.put(("host", self.generation, message))
+
+
+def follow_hosts(output, commands, enabled, debug_on, generation, verified):
+    """一套常驻 OCR 和判重状态，各窗口轮流使用同一个采集进程。"""
+    readers = {}
+    while True:
+        command = commands.get()
+        if command is None:
+            return
+        number, hwnd, key, scope = command
+        if generation.value != number or hwnd is None:
+            continue
+        events = _HostQueue(output, number)
+        try:
+            run(events, hwnd, enabled, debug_on, key, readers=readers, generation=generation,
+                verified=verified, scope=scope)
+        except Exception as exc:
+            events.put(("dead", f"采集异常：{type(exc).__name__}"))
+        finally:
+            verified.value = 0
+
+
+def run(q, hwnd, enabled, debug_on, app_key=None, *, readers=None, generation=None, verified=None, scope=None):
     """enabled 置位=采集，清掉=暂停。暂停时停掉 WGC 会话（Windows 那圈黄色采集边框也跟着没了），
     恢复时重开一个；readers 一直留着，去重状态不丢，恢复后不会把屏幕上的旧消息再报一遍。
     debug_on 置位才往队列里送整帧（一帧 2~3MB），关着一点额外活都不干。"""
     ctypes.windll.user32.SetProcessDPIAware()
     app = chatapps.get(app_key)
     cap = None
-    readers = {}  # {会话名: Reader}，一个会话一套去重状态
+    readers = {} if readers is None else readers
+    desktop = app.key in chatapps.DESKTOP_CHATS
     aliases = {}
     title, head = "", None  # 当前会话名 / 上一帧的头部像素
     last_area = None  # 上次发给父进程的 4 元组，变了才再发一次
@@ -51,35 +83,58 @@ def run(q, hwnd, enabled, debug_on, app_key=None):
     last_moment_reply = None
     last_moment_box = None
     while True:
+        if generation is not None and generation.value != q.generation:
+            if cap is not None:
+                cap.stop()
+            return
         if not enabled.is_set():
+            if verified is not None:
+                verified.value = 0
             if cap is not None:
                 cap.stop()
                 cap = None
                 q.put(("paused",))
-            enabled.wait()
+            enabled.wait(0.15)
+            continue
+        if not host_is_shown(hwnd):
+            if verified is not None:
+                verified.value = 0
+            # 丢弃最小化前尚未处理的帧，保留每个会话的去重状态和用户的采集开关。
+            if cap is not None:
+                cap.stop()
+                cap = None
+            if not ctypes.windll.user32.IsWindow(hwnd):
+                q.put(("dead", "聊天窗口已关闭"))
+                return
+            time.sleep(0.15)
             continue
         if cap is None:
             try:
-                cap = Capture(hwnd)
+                cap = Capture(hwnd, app_key=app.key, verified=verified) if desktop else Capture(hwnd)
             except Exception as e:
                 q.put(("dead", "无法开始采集：" + (" ".join(str(e).split())[:120] or type(e).__name__)))
-                enabled.clear()  # 自己清掉，下一圈就去等着，别一秒重试几十次
-                continue
+                return
             q.put(("resumed",))
         if not cap.alive():
             break
         try:
-            unminimize(hwnd)
             full = cap.settled()
             if full is not None:
                 reader, lines = None, []  # 调试视图要用，消息区没认出来时就是空的
-                area = chat_area(full)  # 每次停稳都重算：拖完窗口微信布局会晚一拍才铺好，只按尺寸变化算一次会锁死
+                area = desktop_chat.locate(full, app.key) if desktop else chat_area(full)
                 if area is None:
+                    if desktop:
+                        cap.area = None
+                        last_area = None
+                        if verified is not None:
+                            verified.value = 0
+                        if not warned:
+                            q.put(("area", None))
                     if title:
                         title, head = "", None
                         q.put(("chat", title))
                     if not warned:
-                        q.put(("status", "消息区认不出来（窗口太小？）"))
+                        q.put(("status", "请打开可识别的普通聊天页面" if desktop else "消息区认不出来（窗口太小？）"))
                         warned = True
                 else:
                     warned = False
@@ -170,7 +225,8 @@ def run(q, hwnd, enabled, debug_on, app_key=None):
                                 previous = readers.pop(old, None)
                                 if previous is not None:
                                     if new in readers:
-                                        previous.seen = (readers[new].seen + previous.seen)[-Reader.SEEN_LIMIT:]
+                                        combined = readers[new].timeline.entries + previous.timeline.entries
+                                        previous.timeline.entries = combined[-Reader.SEEN_LIMIT:]
                                     readers[new] = previous
                             corrected = settings.resolve_title(title, aliases)
                             if corrected != title:
@@ -180,7 +236,8 @@ def run(q, hwnd, enabled, debug_on, app_key=None):
                         if head is None or not np.array_equal(crop, head):  # 名字没动就别白跑一次 OCR
                             # 标题必须精确匹配。识别失败时清空旧会话，下一帧重试。
                             try:
-                                name = settings.conversation_name(read_title(crop, app))
+                                raw = read_title(crop, app)
+                                name = settings.conversation_name(chatapps.scoped_title(scope or app.key, raw))
                             except Exception:
                                 _err(q)
                                 name = ""
@@ -192,10 +249,22 @@ def run(q, hwnd, enabled, debug_on, app_key=None):
                             if title not in readers:
                                 readers[title] = Reader(app)
                             reader = readers[title]
-                            lines = reader.read(full[y0:y1, x0:x1], bg)
+                            if desktop:
+                                scale = (y0-1)/(65 if app.key == "qq" else 95)
+                                lines = reader.read(full[y0:y1, x0:x1], bg, scale=scale)
+                                if verified is not None:
+                                    ticket = cap.verify_editor(full, area)
+                                    if not ticket:
+                                        continue
+                                    q.put(("editor", title, ticket, full.shape[:2]))
+                            else:
+                                lines = reader.read(full[y0:y1, x0:x1], bg)
+                            if generation is not None and generation.value != q.generation:
+                                continue
                             new = reader.new_lines(lines)
-                            if new:
-                                q.put(("lines", title, new, rect, (cap.frame_started, time.perf_counter())))
+                            if reader.last_batch:
+                                q.put(("lines", title, new, rect, (cap.frame_started, time.perf_counter()),
+                                       reader.last_batch))
                 if debug_on.is_set():
                     q.put(("debug", _packet(full, area, title, reader, lines)))
         except Exception:

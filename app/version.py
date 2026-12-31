@@ -19,7 +19,7 @@ def _source_version() -> str:
         except (OSError, subprocess.SubprocessError):
             pass
     # 源码压缩包没有 Git 元数据，使用发布基准检查后续正式版。
-    return "0.3.0-dev"
+    return "0.4.0-dev"
 
 
 VERSION = _source_version()

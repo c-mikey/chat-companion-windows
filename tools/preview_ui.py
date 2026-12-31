@@ -14,6 +14,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from app import settings
+from core import jev_client
 
 
 _STATES = ("ready", "waiting", "loading", "error", "setup", "settings", "paused", "debug")
@@ -184,10 +185,10 @@ def main() -> int:
 
     def fake_jev_models(provider, key, timeout=10):
         """演示不联网：给一小撮假模型，让「获取模型」按钮在本地也走得通。"""
-        return (["typesafe/jev-1.13"] if provider == "openrouter"
+        return (list(jev_client.OPENROUTER_MODELS) if provider == "openrouter"
                 else ["jev-1.13.0", "jev-latest", "jev-preview"])
 
-    def fake_llm_models(protocol, base_url, api_key, timeout=10):
+    def fake_llm_models(protocol, base_url, api_key, timeout=10, headers=None):
         return {"anthropic": ["claude-demo-4", "claude-demo-4-mini"],
                 "gemini": ["gemini-demo-pro", "gemini-demo-flash"]}.get(
             protocol, ["deepseek-flash", "deepseek-reasoner", "demo-model-a", "demo-model-b"])

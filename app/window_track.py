@@ -179,6 +179,11 @@ def get_window_rect(hwnd: int) -> Rect | None:
     return Rect(rc.left, rc.top, rc.right, rc.bottom)
 
 
+def host_is_shown(hwnd: int) -> bool:
+    """被其他窗口遮挡仍可采集，隐藏或最小化时等待用户自行恢复。"""
+    return bool(u32.IsWindowVisible(hwnd) and not u32.IsIconic(hwnd))
+
+
 def get_host_state(hwnd: int | None, own_hwnds: set[int] | None = None) -> tuple[bool, Rect | None]:
     """返回 (是否应当显示挂件, 微信窗口物理像素矩形)。
 
@@ -188,10 +193,7 @@ def get_host_state(hwnd: int | None, own_hwnds: set[int] | None = None) -> tuple
     3. 前台是别的软件，且它盖住了微信超过 65% 的面积 → 自动让位隐藏；
        分屏并排办公（微信大部分露在外面）→ 保持温和显示。
     """
-    if not hwnd:
-        return False, None
-    h = ctypes.c_void_p(hwnd)
-    if not u32.IsWindow(h) or not u32.IsWindowVisible(h) or u32.IsIconic(h):
+    if not hwnd or not host_is_shown(hwnd):
         return False, None
     rect = get_window_rect(hwnd)
     if rect is None or rect.width < 200 or rect.height < 200:
@@ -213,6 +215,7 @@ _GWL_EXSTYLE = -20
 _WS_EX_TOPMOST = 0x00000008
 _SWP_NOSIZE = 0x0001
 _SWP_NOMOVE = 0x0002
+_SWP_NOZORDER = 0x0004
 _SWP_NOACTIVATE = 0x0010
 _SWP_NOOWNERZORDER = 0x0200
 _HWND_TOP = 0
@@ -354,20 +357,32 @@ def compute_rail_placement(
     rail_h: int,
     top_offset: int = 74,
 ) -> RailPlacement:
-    """流线侧耳三级自适应停靠：
-    - top_offset=74 避开微信顶部灰色标题栏，让白色挂耳直接融入微信纯白聊天区；
-    - x = win.right - 2（侧耳描边中心线仍在本地 x=2.0 即全局 win.right，
-      而内部纯白填充多延 2px 轻轻盖住微信原生 1px 灰色 DWM 边线，视觉上真正无缝长出！）。
-    """
+    """矩形右边界不含在窗口内。优先完整外贴，左右都放不下才启用可拖动的浮窗。"""
     y = max(screen.top + 8, min(win.top + top_offset, screen.bottom - rail_h - 8))
-    if screen.right - win.right >= rail_w + 4:
-        return RailPlacement(x=win.right - 2, y=y, side="right")
-    if win.left - screen.left >= rail_w + 4:
-        return RailPlacement(x=win.left - rail_w + 2, y=y, side="left")
+    # 窗口变矮时上移挂耳，给窗框上下圆角留出直线衔接段。
+    lo = max(screen.top + 8, win.top + 10)
+    hi = min(screen.bottom - rail_h - 8, win.bottom - rail_h - 10)
+    if lo <= hi:
+        y = max(lo, min(y, hi))
+    if screen.right - win.right >= rail_w:
+        return RailPlacement(x=win.right, y=y, side="right")
+    if win.left - screen.left >= rail_w:
+        return RailPlacement(x=win.left - rail_w, y=y, side="left")
     inner_x = min(win.right - rail_w - 10, screen.right - rail_w - 10)
     inner_x = max(screen.left + 8, inner_x)
     inner_y = max(screen.top + 52, min(win.top + 52, screen.bottom - rail_h - 12))
     return RailPlacement(x=inner_x, y=inner_y, side="inner_right")
+
+
+def align_rail_pixels(rail_hwnd: int, host: Rect, side: str) -> None:
+    """Qt 整数逻辑坐标无法表达所有物理像素。仅校正挂耳横坐标，不抢焦点或改变层级。"""
+    rc = wintypes.RECT()
+    if side not in ("right", "left") or not u32.GetWindowRect(rail_hwnd, ctypes.byref(rc)):
+        return
+    x = host.right if side == "right" else host.left - (rc.right - rc.left)
+    if x != rc.left:
+        flags = _SWP_NOSIZE | _SWP_NOZORDER | _SWP_NOACTIVATE | _SWP_NOOWNERZORDER
+        u32.SetWindowPos(rail_hwnd, None, x, rc.top, 0, 0, flags)
 
 
 def compute_lyrics_placement(
@@ -463,7 +478,7 @@ if __name__ == "__main__":
     # 1. 常规居中的微信窗口 → 右侧外贴 + 底部外贴向下展
     w_normal = Rect(300, 120, 1180, 760)
     rp = compute_rail_placement(w_normal, scr, 54, 196)
-    assert rp.side == "right" and rp.x == 1178
+    assert rp.side == "right" and rp.x == w_normal.right
     lp = compute_lyrics_placement(w_normal, scr, (280, 60, 870, 520), 42, 160, expanded=True)
     assert lp.mode == "bottom_out" and lp.expand_dir == "down" and lp.y == 766
 

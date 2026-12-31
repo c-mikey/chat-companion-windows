@@ -403,11 +403,14 @@ def _check_manual_correction(ov):
     with tempfile.TemporaryDirectory() as tmp, patch.object(settings, "_CONFIG", os.path.join(tmp, "config.json")):
         settings.save(sync_chats_list=["夏目", "阅读群"], enabled_reply_chats_list=["夏目"],
                       collected_dir_text=tmp)
+        assert collector.collect("夏目", "her", None, "周末见")
+        assert collector.collect("阅读群", "me", None, "好")
         ov.set_chat("朋友圈")
         ov.open_settings(tab=0)
         assert not sw.correctNameButton.isVisible()
         ov.set_chat("夏目")
-        ov.log_message("her", "周末见")
+        ov.log_message("her", "周末见\n\n到时联系")
+        assert sw.feed.blockCount() == 1 and "周末见\n\n到时联系" in sw.feed.toPlainText()
         sw.correctNameButton.click()
         dialog = ov.app.activeModalWidget()
         assert dialog.nameEdit.selectedText() == "夏目" and not dialog.confirm.isEnabled()
@@ -417,6 +420,8 @@ def _check_manual_correction(ov):
         assert ov.current_chat() == "夏日" and "周末见" in sw.feed.toPlainText()
         assert settings.enabled_reply_chats() == ["夏日"]
         assert settings.sync_chats() == ["夏日", "阅读群"]
+        assert not (Path(tmp) / "夏目.jsonl").exists()
+        assert (Path(tmp) / "夏日.jsonl").is_file()
 
         sw.syncListButton.click()
         sw.listSearch.setText("夏")
@@ -441,9 +446,35 @@ def _check_manual_correction(ov):
         ov.app.processEvents()
         assert ov.current_chat() == "另一个会话"
         assert settings.resolve_title("夏目") == "阅读群"
+        assert not (Path(tmp) / "夏日.jsonl").exists()
+        assert collector.collect("夏目", "me", None, "稍后见")
+        rows = (Path(tmp) / "阅读群.jsonl").read_text(encoding="utf-8").splitlines()
+        assert len(rows) == 3 and all(json.loads(row)["chat"] == "阅读群" for row in rows)
         assert sw.listCount.text() == "1" and not sw.listSearch.text()
         assert sw.chatList.currentIndex().data() == "阅读群"
         sw.listBack.click()
+
+
+def _check_timeline(ov):
+    from datetime import datetime, timedelta
+    from app.timeline import Entry
+
+    title = "时间线测试"
+    now = datetime.now().astimezone()
+    past = now - timedelta(days=2)
+    early = Entry("one", ("me", None, "周一的消息"), now, past, "label")
+    recent = Entry("two", ("her", "小林", "接下来的消息"), now)
+    ov.set_chat(title)
+    ov.show_timeline(title, [recent])
+    ov.show_timeline(title, [early, recent])
+    panel = ov.settings_win.feed
+    expected = panel.toPlainText()
+    assert panel.blockCount() == 2 and "采集 " in expected
+    assert early.display_time(now.date()) in expected
+    assert expected.index("周一的消息") < expected.index("接下来的消息")
+    ov.set_chat("别的会话")
+    ov.set_chat(title)
+    assert panel.toPlainText() == expected
 
 
 def test_qt_ui_v2_smoke():
@@ -728,6 +759,7 @@ def test_qt_ui_v2_smoke():
                 _check_settings_lists(ov)
                 _check_moments_excluded_from_chat_lists(ov)
                 _check_manual_correction(ov)
+                _check_timeline(ov)
             finally:
                 if ov.tray is not None:
                     ov.tray.hide()

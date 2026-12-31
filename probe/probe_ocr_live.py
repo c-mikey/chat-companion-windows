@@ -109,16 +109,6 @@ hwnd = find_wechat_hwnd()
 cap = WindowsCapture(window_hwnd=hwnd)
 
 
-def unminimize(hwnd):
-    """Windows 不渲染最小化的窗口，什么截图法都拿不到画面。发现被最小化就无激活还原，再压到所有窗口最底下——
-    看着跟收起来一样，但 DWM 继续画，能截。不抢焦点、不动大小位置。"""
-    u32 = ctypes.windll.user32
-    if u32.IsIconic(hwnd):
-        u32.ShowWindow(hwnd, 4)  # SW_SHOWNOACTIVATE
-        u32.SetWindowPos(hwnd, 1, 0, 0, 0, 0, 0x13)  # HWND_BOTTOM, SWP_NOSIZE|SWP_NOMOVE|SWP_NOACTIVATE
-        print("微信被最小化了（系统不渲染最小化窗口，截不到）→ 已还原并压到最底层，别最小化，用别的窗口盖住就行")
-
-
 @cap.event
 def on_frame_arrived(frame, control):
     """采集线程：只做跟上一帧比，变了就把整帧挂成 pending，消息区定位 + OCR 交给主线程去抖后再做。"""
@@ -209,7 +199,8 @@ print("盯着微信中… Ctrl-C 结束")
 try:
     while not ctl.is_finished():
         time.sleep(0.05)
-        unminimize(hwnd)
+        if ctypes.windll.user32.IsIconic(hwnd) or not ctypes.windll.user32.IsWindowVisible(hwnd):
+            continue
         now = time.perf_counter()
         if state["pending"] is not None and (now - state["t"] > SETTLE or now - state["t0"] > MAX_WAIT):
             full, state["pending"] = state["pending"], None

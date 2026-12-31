@@ -223,7 +223,7 @@ class ChatTitleTests(unittest.TestCase):
         q, enabled = SimpleQueue(), Event()
         enabled.set()
         with (patch.object(worker, "Capture", return_value=capture),
-              patch.object(worker, "unminimize"), patch.object(worker.time, "sleep"),
+              patch.object(worker, "host_is_shown", return_value=True), patch.object(worker.time, "sleep"),
               patch.object(worker, "chat_area", return_value=area),
               patch.object(worker.moments, "find_moments_nav_bar", return_value=None),
               patch.object(worker, "read_title", side_effect=names),
@@ -252,7 +252,7 @@ class ChatTitleTests(unittest.TestCase):
         q, enabled = SimpleQueue(), Event()
         enabled.set()
         with (patch.object(worker, "Capture", return_value=capture),
-              patch.object(worker, "unminimize"), patch.object(worker.time, "sleep"),
+              patch.object(worker, "host_is_shown", return_value=True), patch.object(worker.time, "sleep"),
               patch.object(worker, "chat_area", return_value=(0, 40, 160, 90, [240] * 3, 0)),
               patch.object(worker.moments, "find_moments_nav_bar", return_value=None),
               patch.object(worker, "read_title", return_value="林木木"),

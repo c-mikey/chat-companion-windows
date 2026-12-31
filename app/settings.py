@@ -20,6 +20,7 @@ from hashlib import sha256
 from threading import RLock
 
 from app.chat_titles import saved_title
+from app.chatapps import APPS, account_scope, scoped_title, split_title
 from core.providers import CUSTOM, DRAFT_PROVIDERS, JEV_ENV, JEV_PROVIDERS, LEGACY, LLM_ENV
 
 try:
@@ -59,6 +60,7 @@ _DEFAULT_DRAFT = "deepseek"
 _DEFAULT_THEME = "light"
 _DEFAULT_UPDATE_REPO = "c-mikey/chat-companion-windows"
 _DEFAULT_COLLECTED_DIR = os.path.join(os.path.expanduser("~"), "JevChat-collected")
+_DEFAULT_ENABLED_APPS = frozenset({"wechat", "kakaotalk"})
 _CHAT_DEFAULT_SNAPSHOTS = "chat_default_snapshots"
 _DPAPI_NO_UI = 0x01
 
@@ -137,6 +139,57 @@ def _read(name: str, default=None):
     return default if value is None else value
 
 
+def _enabled_apps(raw) -> set[str]:
+    if not isinstance(raw, list):
+        return set(_DEFAULT_ENABLED_APPS)
+    return {key for key in raw if isinstance(key, str) and key in APPS}
+
+
+def enabled_apps() -> set[str]:
+    return _enabled_apps(_read("enabled_apps"))
+
+
+def app_scope(key: str) -> str:
+    labels = _read("chat_account_labels", {})
+    value = labels.get(key) if isinstance(labels, dict) else None
+    return account_scope(key, value if isinstance(value, str) else "")
+
+
+@_config_transaction
+def set_account_label(key: str, value: str):
+    scope = account_scope(key, value.strip())
+    data = _load_config()
+    labels = dict(data.get("chat_account_labels") or {})
+    labels[key] = scope.partition(":")[2]
+    data["chat_account_labels"] = labels
+    _write_config(data)
+
+
+@_config_transaction
+def set_app_enabled(key: str, on: bool) -> set[str]:
+    if key not in APPS:
+        raise ValueError("未知聊天应用。")
+    data = _load_config()
+    apps = _enabled_apps(data.get("enabled_apps"))
+    if on:
+        apps.add(key)
+    else:
+        apps.discard(key)
+    stored = sorted(apps)
+    if data.get("enabled_apps") != stored:
+        data["enabled_apps"] = stored
+        _write_config(data)
+    return apps
+
+
+def _saved_chat_title(title: str | None) -> str:
+    app_key, name = split_title(str(title or "").strip())
+    name = name.strip()
+    if app_key == "wechat":
+        name = saved_title(name)
+    return scoped_title(app_key, name)
+
+
 def chat_aliases() -> dict[str, str]:
     """只使用本机明确确认的全名对应关系，禁止串联、循环或映射到朋友圈。"""
     return _chat_aliases(_read("chat_aliases"))
@@ -145,13 +198,18 @@ def chat_aliases() -> dict[str, str]:
 def _chat_aliases(raw) -> dict[str, str]:
     if not isinstance(raw, dict):
         return {}
-    pairs = {saved_title(k): saved_title(v) for k, v in raw.items() if isinstance(v, str)}
-    return {k: v for k, v in pairs.items()
-            if k and v and MOMENTS_TITLE not in (k, v) and v not in pairs}
+    pairs = {}
+    for key, value in raw.items():
+        if not isinstance(value, str):
+            continue
+        old, new = _saved_chat_title(key), _saved_chat_title(value)
+        if old and new and MOMENTS_TITLE not in (old, new) and split_title(old)[0] == split_title(new)[0]:
+            pairs[old] = new
+    return {old: new for old, new in pairs.items() if new not in pairs}
 
 
 def resolve_title(title: str | None, aliases: dict[str, str] | None = None) -> str:
-    name = saved_title(title)
+    name = _saved_chat_title(title)
     if not name or name == MOMENTS_TITLE:
         return name
     if aliases is None:
@@ -247,7 +305,7 @@ def _seed_chat_snapshot(data: dict, title: str, *, name_saved: bool = False) -> 
 @_config_transaction
 def remember_chat_defaults(title: str | None) -> None:
     """为已确认识别的普通会话记住首次继承的设置，重复识别不写盘。"""
-    name = saved_title(title)
+    name = _saved_chat_title(title)
     if not name or name == MOMENTS_TITLE:
         return
     cached = _read_config()
@@ -343,28 +401,34 @@ def _registered_names(data: dict, aliases: dict[str, str]) -> list[str]:
 
 def _preserve_disabled_history(data: dict, aliases: dict[str, str], features: list[_ChatFeature]) -> None:
     """只凭文件名可保留关闭状态，不能据此持久开启功能。"""
-    from app.collector import sanitize_filename
+    from app.collector import app_collected_dir, sanitize_filename
 
     directory = str(data.get("collected_dir") or "").strip() or _DEFAULT_COLLECTED_DIR
-    try:
-        with os.scandir(directory) as entries:
-            for entry in entries:
-                stem, ext = os.path.splitext(entry.name)
-                suffix = stem.rpartition(" (")[2]
-                if (ext.lower() != ".jsonl" or not entry.is_file(follow_symlinks=False)
-                        or len(stem) >= 120 or "_" in stem or stem == "unnamed"
-                        or (suffix.endswith(")") and suffix[:-1].isdigit())
-                        or saved_title(stem) != stem or sanitize_filename(stem) != stem):
-                    continue
-                title = resolve_title(stem, aliases)
-                if not title or title == MOMENTS_TITLE:
-                    continue
-                flags = _snapshot_flags(_snapshots(data).get(_title_key(title)))
-                missing = {feature.snapshot: False for feature in features if feature.snapshot not in flags}
-                if missing:
-                    _store_snapshot(data, title, {**flags, **missing})
-    except OSError:
-        return
+    for app_key in APPS:
+        path = app_collected_dir(app_key, directory)
+        if not os.path.isdir(path):
+            continue
+        try:
+            with os.scandir(path) as entries:
+                for entry in entries:
+                    stem, ext = os.path.splitext(entry.name)
+                    suffix = stem.rpartition(" (")[2]
+                    scoped = scoped_title(app_key, stem)
+                    if (ext.lower() != ".jsonl" or not entry.is_file(follow_symlinks=False)
+                            or len(stem) >= 120 or "_" in stem or stem == "unnamed"
+                            or (suffix.endswith(")") and suffix[:-1].isdigit())
+                            or _saved_chat_title(scoped) != scoped or split_title(scoped)[0] != app_key
+                            or sanitize_filename(stem) != stem):
+                        continue
+                    title = resolve_title(scoped, aliases)
+                    if not title or title == MOMENTS_TITLE:
+                        continue
+                    flags = _snapshot_flags(_snapshots(data).get(_title_key(title)))
+                    missing = {feature.snapshot: False for feature in features if feature.snapshot not in flags}
+                    if missing:
+                        _store_snapshot(data, title, {**flags, **missing})
+        except OSError:
+            continue
 
 
 class ChatNameConflict(ValueError):
@@ -378,8 +442,8 @@ def _checked_chat_name(value: str, *, strict: bool = False) -> str:
                       for char in value):
         raise ValueError("会话名不能包含换行或控制字符。")
     name = value.strip()
-    saved = saved_title(name)
-    if not saved or saved in (MOMENTS_TITLE, "当前会话"):
+    saved = _saved_chat_title(name)
+    if not saved or saved == MOMENTS_TITLE:
         raise ValueError("请输入普通会话的完整名称。")
     if strict and saved != name:
         raise ValueError("请去掉识别出的群人数和搜索图标，填写完整会话名。")
@@ -401,8 +465,12 @@ def _rename_roster(raw: list, names: list[str], old: str, new: str, keep: str) -
 
 @_config_transaction
 def correct_chat_name(old: str, new: str, *, merge: bool = False) -> str:
-    """修正本机正式会话名，并在一次保存中迁移该会话的设置。"""
+    """一起迁移本机会话设置和当前同步目录下的聊天记录。"""
+    from app.history_files import migrate_history
+
     old, new = _checked_chat_name(old), _checked_chat_name(new, strict=True)
+    if split_title(old)[0] != split_title(new)[0]:
+        raise ValueError("会话只能在同一个聊天应用内更名或合并。")
     if old == new:
         raise ValueError("新会话名和当前名称相同。")
 
@@ -448,7 +516,7 @@ def correct_chat_name(old: str, new: str, *, merge: bool = False) -> str:
     renamed = {alias: new for alias, name in aliases.items() if name == old and alias != new}
     renamed[old] = new
     affected = renamed.keys() | {new}
-    stored = {alias: name for alias, name in (raw_aliases or {}).items() if saved_title(alias) not in affected}
+    stored = {alias: name for alias, name in (raw_aliases or {}).items() if _saved_chat_title(alias) not in affected}
     stored.update(renamed)
     expected = {alias: name for alias, name in aliases.items() if alias not in affected}
     expected.update(renamed)
@@ -458,7 +526,9 @@ def correct_chat_name(old: str, new: str, *, merge: bool = False) -> str:
     if old_flags:
         snapshots.pop(old_key, None)
         _store_snapshot(data, new, {**old_flags, **new_flags}, name_saved=True)
-    _write_config(data)
+    sources = {alias for alias, target in expected.items() if target == new}
+    with migrate_history(sources, new, collected_dir(), merge=merge):
+        _write_config(data)
     return new
 
 

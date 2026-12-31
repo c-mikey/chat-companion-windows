@@ -164,6 +164,28 @@ def _norm(t: str) -> str:
     return re.sub(r"[\s\W_]+", "", t).lower()
 
 
+def merge_avoid_candidates(existing: list[str] | None, new_items: list[str] | None = None,
+                           limit: int = 9) -> list[str]:
+    """合并并按去标点归一化去重，保留最近若干条作为避重参考。"""
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in list(existing or []) + list(new_items or []):
+        text = str(raw or "").strip()
+        key = _norm(text)
+        if text and key and key not in seen:
+            seen.add(key)
+            out.append(text)
+    return out[-limit:] if limit > 0 else out
+
+
+def _drop_avoided(cands: list[str], avoid_items: list[str]) -> list[str]:
+    """剔除与上一批完全相同或仅改空白/标点/大小写的候选，不触发额外模型调用。"""
+    blocked = {_norm(x) for x in avoid_items if _norm(x)}
+    if not blocked:
+        return list(cands)
+    return [c for c in cands if _norm(c) not in blocked]
+
+
 def _suspects(messages: list, keep: int) -> list[str]:
     """上下文里长得像提示词注入的对方消息（不管是不是最新一条——模型会把它当长期指令）。"""
     out = []
@@ -246,7 +268,8 @@ def draft_candidates(messages: list, relationship: str, provider: str = "deepsee
                      extra_samples: list[str] | None = None,
                      persona_note: str = "",
                      cli_agent: str | None = None, on_incomplete=None, cancelled=None,
-                     codex_speed: str = "standard") -> list[str]:
+                     codex_speed: str = "standard",
+                     avoid: list[str] | None = None) -> list[str]:
     """messages: [(from, text)] 或 [(from, text, name)]，from ∈ {her, me}，name = 群里的发言人；
     只看最近 keep 条。返回最多 3 条中文候选（过滤后可能是 0 条，调用方要处理）。
     支持 cli_agent（免 API Key 调用本地已登录的大厂 Agent CLI）或 API Key 直连。"""
@@ -293,6 +316,13 @@ def draft_candidates(messages: list, relationship: str, provider: str = "deepsee
     if guidance and guidance.strip() and not is_group:
         # 群聊不强行灌入 1 对 1 恋爱口径的 Jev 小抄，避免把群友间闲聊误判成「结束话题/简短留白」
         user += f"\n\n{guidance.strip()}"
+    avoid_items = merge_avoid_candidates(avoid)
+    if avoid_items:
+        user += (
+            "\n\n用户对上一批建议不满意，要求换一批。以下说法不要重复，也不要只改标点、语气词或微调几个字，"
+            "请换角度、节奏或表达方式重新写 3 条全新候选：\n"
+            + "\n".join(f"- {item}" for item in avoid_items)
+        )
     user += "\n\n输出恰好 3 条候选，按推荐优先级从高到低排，纯 JSON 数组，每条一句。"
 
     thinking = thinking and supports_thinking(provider, cli_agent)
@@ -315,8 +345,9 @@ def draft_candidates(messages: list, relationship: str, provider: str = "deepsee
     her_recent = _her_recent(messages)
     cands = _sanitize(_parse_candidates(content), suspects, her_recent)
     if len(cands) < 3 and not (cancelled and cancelled()):
-        if cands and on_incomplete:
-            on_incomplete(cands.copy())
+        preview_cands = _drop_avoided(cands, avoid_items) if avoid_items else cands
+        if preview_cands and on_incomplete:
+            on_incomplete(preview_cands.copy())
         # 模型偶尔只给 1~2 条（V4.1 Flash 实测会把三条揉成一条）。带着它的回答追问一次，要补齐的那几条。
         need = 3 - len(cands)
         try:
@@ -327,6 +358,10 @@ def draft_candidates(messages: list, relationship: str, provider: str = "deepsee
         except JevError:
             extra = []
         cands = _sanitize(cands + extra, suspects, her_recent)
+    if avoid_items:
+        cands = _drop_avoided(cands, avoid_items)
+        if not cands:
+            raise JevError("这次生成的建议与上一批重复，请重试换一批")
     return cands[:3]  # 可能仍不足 3 条，下游按实际条数处理
 
 
@@ -346,6 +381,8 @@ def draft_moment_comments(
     persona_note: str = "",
     cli_agent: str | None = None,
     codex_speed: str = "standard",
+    avoid: list[str] | None = None,
+    cancelled=None,
 ) -> tuple[list[str], bool]:
     """返回评论候选及成功的请求是否附图。"""
     thinking = thinking and supports_thinking(provider, cli_agent)
@@ -370,6 +407,13 @@ def draft_moment_comments(
         context += f"\n\n{persona_note.strip()}"
     if style and style.strip():
         context += f"\n\n我对自己口吻的描述：{style.strip()}"
+    avoid_items = merge_avoid_candidates(avoid)
+    if avoid_items:
+        context += (
+            "\n\n用户对上一批评论不满意，要求换一批。以下评论不要重复，也不要只改标点、语气词或微调几个字，"
+            "请换切入点、语气或表达方式重新写 3 条全新评论：\n"
+            + "\n".join(f"- {item}" for item in avoid_items)
+        )
     context += "\n\n输出恰好 3 条朋友圈评论，按推荐度从高到低排，纯 JSON 数组。"
 
     def prompt(image):
@@ -379,10 +423,11 @@ def draft_moment_comments(
 
     if cli_agent:
         def request(image):
+            opts = {"cancelled": cancelled} if cancelled is not None else {}
             return cli_agents.chat(
                 cli_agent, MOMENT_SYSTEM, [prompt(image)],
                 model=model, timeout=max(timeout, 28.0), thinking=thinking,
-                image_bytes=image, codex_speed=codex_speed,
+                image_bytes=image, codex_speed=codex_speed, **opts,
             )
     else:
         spec = DRAFT_PROVIDERS[provider]
@@ -407,6 +452,10 @@ def draft_moment_comments(
         content = request(send_img)
 
     cands = _sanitize(_parse_candidates(content), [], ocr_lines[-5:] if ocr_lines else ())
+    if avoid_items:
+        cands = _drop_avoided(cands, avoid_items)
+        if not cands:
+            raise JevError("这次生成的评论与上一批重复，请重试换一批")
     if not cands:
         raise JevError("未能生成可用的朋友圈评论建议")
     return cands[:3], bool(send_img)

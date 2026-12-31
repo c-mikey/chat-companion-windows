@@ -38,6 +38,15 @@ def persona_path() -> str:
     return _PERSONA_PATH
 
 
+def path_for_chat(title: str) -> str:
+    """不同软件的口吻样本、纠偏内容分开保存，原微信路径不变。"""
+    from app.chatapps import split_title
+    key, _ = split_title(title)
+    if key == "wechat":
+        return _PERSONA_PATH
+    return os.path.join(os.path.dirname(_PERSONA_PATH), f"persona.{key.replace(':', '.')}.json")
+
+
 def _norm(text: str) -> str:
     return re.sub(r"[\s\W_]+", "", str(text or "")).lower()
 

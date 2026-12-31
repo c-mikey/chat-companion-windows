@@ -70,16 +70,6 @@ def find_wechat_hwnd():
     return find_chat_hwnd()[0]
 
 
-def unminimize(hwnd):
-    """Windows 不渲染最小化的窗口，什么截图法都拿不到画面。发现被最小化就无激活还原，再压到所有窗口最底下——
-    看着跟收起来一样，但 DWM 继续画。不抢焦点、不动大小位置。返回是否动了手。"""
-    if not u32.IsIconic(hwnd):
-        return False
-    u32.ShowWindow(hwnd, 4)  # SW_SHOWNOACTIVATE
-    u32.SetWindowPos(hwnd, 1, 0, 0, 0, 0, 0x13)  # HWND_BOTTOM, SWP_NOSIZE|SWP_NOMOVE|SWP_NOACTIVATE
-    return True
-
-
 def chat_area(full, header_h=_HEADER_HEIGHT):
     """消息列表区 (x0, y_top, x1, y_in, 面板底色, y_pane)，全靠像素锚点，不写死坐标，深浅主题通用：
     - 面板底色 = 右半边最常见的颜色（抽样算，全量 np.unique 在 2560 宽的图上要半秒）
@@ -120,10 +110,12 @@ class Capture:
     """WGC 盯窗口。采集线程只做「跟上一帧比」；settled() 在画面停稳后交出整帧，中间帧（滚动动画、
     新消息滑入的半截气泡）全跳过。动图表情永远停不稳，所以最多等 max_wait 秒照样交。"""
 
-    def __init__(self, hwnd, settle=0.25, max_wait=1.0):
+    def __init__(self, hwnd, settle=0.25, max_wait=1.0, *, app_key="wechat", verified=None):
         from windows_capture import WindowsCapture
 
         self.settle, self.max_wait = settle, max_wait
+        self._desktop = app_key in chatapps.DESKTOP_CHATS
+        self._verified = verified
         self.shape = self.area = self._last_frame = self.pending = None
         self.t = self.t0 = 0.0
         self._pending_since = self.frame_started = 0.0
@@ -143,6 +135,25 @@ class Capture:
     def on_frame_arrived(self, frame, control):
         arrived = time.perf_counter()
         full = np.ascontiguousarray(frame.frame_buffer[:, :, :3][:, :, ::-1])  # BGRA → RGB；缓冲区回调后就没了，必须拷
+        if self._desktop:
+            # 首帧先交给工作线程定位。之后只比较标题与消息区，忽略编辑光标。
+            previous = self._last_frame
+            area = self.area
+            if previous is None or previous.shape != full.shape or area is None:
+                changed = previous is None or not np.array_equal(previous, full)
+                title_changed = changed
+            else:
+                x, top, r, bottom, _, pane = area
+                title = np.s_[pane:top, x:r]
+                title_changed = not np.array_equal(previous[title], full[title])
+                changed = title_changed or not np.array_equal(
+                    previous[top:bottom+2, x:r], full[top:bottom+2, x:r])
+            with self._pending_ready:
+                if title_changed and self._verified is not None:
+                    self._verified.value = 0
+                self._last_frame = full
+                self._schedule(full, arrived, changed)
+            return
         if full.max() == 0:
             return
         if self.area is None or full.shape != self.shape:
@@ -161,6 +172,9 @@ class Capture:
             or not np.array_equal(full[title], previous[title])
             or not np.array_equal(full[chat], previous[chat])
         )
+        self._schedule(full, arrived, changed)
+
+    def _schedule(self, full, arrived, changed):
         with self._pending_ready:
             if changed:
                 self.t = time.perf_counter()
@@ -170,6 +184,19 @@ class Capture:
                     self._pending_ready.notify()
             if changed or self.pending is not None:
                 self.pending = full
+
+    def verify_editor(self, frame, area):
+        """标题从 OCR 开始到现在始终一致，才允许本次填入。"""
+        x, top, r, _, _, pane = area
+        header = np.s_[pane:top, x:r]
+        with self._pending_ready:
+            current = self._last_frame
+            if (current is not None and current.shape == frame.shape
+                    and np.array_equal(current[header], frame[header])):
+                ticket = time.monotonic_ns()
+                self._verified.value = ticket
+                return ticket
+        return 0
 
     def on_closed(self):
         pass

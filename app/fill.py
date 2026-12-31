@@ -4,6 +4,8 @@ import ctypes
 import ctypes.wintypes as w
 import time
 
+from app.window_track import host_is_shown
+
 u32, k32 = ctypes.windll.user32, ctypes.windll.kernel32
 
 # 64 位下 ctypes.windll 默认 restype 是 32 位 c_int，而 GlobalAlloc 返回 64 位 HGLOBAL——
@@ -66,12 +68,13 @@ def _compute_input_click_point(win_rect: tuple[int, int, int, int], area: tuple[
     return int(cx), int(cy)
 
 
-def _focus_and_paste(hwnd, cx: int, cy: int, text: str) -> None:
+def _focus_and_paste(hwnd, cx: int, cy: int, text: str, *, guard=None) -> None:
     """写剪贴板 → 激活窗口 → 点击目标输入区 → Ctrl+End → Ctrl+V（绝不按回车/发送）。"""
-    from app.capture import unminimize
-
+    if not host_is_shown(hwnd):
+        raise RuntimeError("聊天窗口已隐藏或最小化")
+    if guard:
+        guard()
     set_clipboard(text)
-    unminimize(hwnd)
 
     # SetForegroundWindow 有前台窗口保护，普通后台进程会被拒；AttachThreadInput 绕过
     fg = u32.GetForegroundWindow()
@@ -83,21 +86,33 @@ def _focus_and_paste(hwnd, cx: int, cy: int, text: str) -> None:
         u32.AttachThreadInput(our_tid, fg_tid, False)
         time.sleep(0.15)  # 给聊天窗口一点时间响应前台切换
 
+    def check_target():
+        if not host_is_shown(hwnd) or u32.GetForegroundWindow() != hwnd:
+            raise RuntimeError("聊天窗口已离开前台，已取消填入")
+        if guard:
+            guard()
+
+    check_target()
     old = w.POINT()
     u32.GetCursorPos(ctypes.byref(old))
-    u32.SetCursorPos(int(cx), int(cy))
+    try:
+        u32.SetCursorPos(int(cx), int(cy))
+        time.sleep(0.05)
+        check_target()
+        u32.mouse_event(0x2, 0, 0, 0, 0)  # 左键按下
+        u32.mouse_event(0x4, 0, 0, 0, 0)  # 抬起
+        time.sleep(0.05)
+    finally:
+        u32.SetCursorPos(old.x, old.y)
     time.sleep(0.05)
-    u32.mouse_event(0x2, 0, 0, 0, 0)  # 左键按下
-    u32.mouse_event(0x4, 0, 0, 0, 0)  # 抬起
-    time.sleep(0.05)
-    u32.SetCursorPos(old.x, old.y)
-    time.sleep(0.05)
+    check_target()
     # 光标移到已有文本的绝对末尾：避免点击落在中间导致串行错乱
     u32.keybd_event(0x11, 0, 0, 0)  # Ctrl 按下
     u32.keybd_event(0x23, 0, 0, 0)  # End 按下（VK_END）
     u32.keybd_event(0x23, 0, 2, 0)  # End 抬起
     u32.keybd_event(0x11, 0, 2, 0)  # Ctrl 抬起
     time.sleep(0.05)
+    check_target()
     u32.keybd_event(0x11, 0, 0, 0)  # Ctrl
     u32.keybd_event(0x56, 0, 0, 0)  # V
     u32.keybd_event(0x56, 0, 2, 0)
@@ -118,13 +133,20 @@ def _compute_box_click_point(win_rect: tuple[int, int, int, int], box: tuple[int
     return int(cx), int(cy)
 
 
-def fill(hwnd, area, text):
+def fill(hwnd, area, text, *, app_key=None, guard=None):
     """area = 消息区 (x0, y0, x1, y1)；输入框就在底线 y1 下面。"""
-    r = w.RECT()
-    if ctypes.windll.dwmapi.DwmGetWindowAttribute(hwnd, 9, ctypes.byref(r), ctypes.sizeof(r)) != 0:  # 扩展边界，跟 WGC 帧对齐
-        u32.GetWindowRect(hwnd, ctypes.byref(r))
-    cx, cy = _compute_input_click_point((r.left, r.top, r.right, r.bottom), area)
-    _focus_and_paste(hwnd, cx, cy, text)
+    from app import window_track
+    r = window_track.get_window_rect(hwnd)
+    if not r:
+        raise RuntimeError("聊天窗口不可用")
+    rect = (r.left, r.top, r.right, r.bottom)
+    if app_key:
+        from app.desktop_chat import editor_point
+        cx, cy = editor_point(rect, area, app_key)
+        _focus_and_paste(hwnd, cx, cy, text, guard=guard)
+    else:
+        cx, cy = _compute_input_click_point(rect, area)
+        _focus_and_paste(hwnd, cx, cy, text)
 
 
 def fill_box(hwnd, box, text):

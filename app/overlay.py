@@ -27,7 +27,7 @@ from qfluentwidgets import (
 )
 
 from app import collector, i18n, persona, settings, window_track
-from app.rail_shape import RAIL_HEIGHT, RAIL_WIDTH, rail_outline
+from app.rail_shape import RAIL_HEIGHT, RAIL_WIDTH, frame_outline, rail_outline
 from app.settings_win import SettingsWindow
 from app.i18n import LANGUAGES, T, bind
 from app.version import VERSION
@@ -150,13 +150,14 @@ class _GlowFrame(QWidget):
     """贴合微信外缘的 1.5px 蓝紫渐变极细空心边框：
     - 100% 鼠标穿透，不拦截任何点击；
     - 不再强制 TOPMOST（改为严格跟随微信 Z 轴图层，绝不凌驾于贴图/截图或遮挡窗口之上）；
-    - 与流线侧耳衔接的一段自动断开留口，合成一整条无缝连续外轮廓，彻底消除窗口与侧耳之间的竖线！
+    - 同一透明图层绘制窗框和挂耳，曲线两端的半个笔宽不会被挂耳窗口裁掉。
     """
 
     def __init__(self):
         super().__init__()
         self._clickthrough_applied = False
-        self._notch: tuple[str, float, float] | None = None  # (side, local_y0, local_y1)
+        self._frame = QRectF()
+        self._outline = QPainterPath()
         self.setWindowFlags(
             Qt.Tool | Qt.FramelessWindowHint | Qt.WindowTransparentForInput
         )
@@ -164,9 +165,41 @@ class _GlowFrame(QWidget):
         self.setAttribute(Qt.WA_TransparentForMouseEvents, True)
         self.setAttribute(Qt.WA_ShowWithoutActivating, True)
 
-    def set_notch(self, notch: tuple[str, float, float] | None):
-        if self._notch != notch:
-            self._notch = notch
+    def fit_to_host(self, host: window_track.Rect, physical: window_track.Rect, rail: "_DockedRail"):
+        left = rail._side == "left"
+        # 极矮或部分移出屏幕的宿主可能容不下整条挂耳，避免描边折返穿过窗角。
+        joined = (rail.isVisible() and rail._side in ("left", "right")
+                  and host.top + 8 <= rail.y() and rail.y() + rail.height() <= host.bottom - 8)
+        frame = QRectF(host.left, host.top, host.width, host.height)
+        bounds = frame.toRect()
+        if joined:
+            bounds = bounds.united(rail.geometry())
+        # 给完整笔宽和分数缩放的取整误差留出透明边距。只有这层跨过接缝。
+        self.setGeometry(bounds.adjusted(-2, -2, 2, 2))
+        if not self.isVisible():
+            self.show()
+        frame.translate(-self.x(), -self.y())
+        rail_y = rail.y() - self.y()
+        dpr = self.devicePixelRatioF()
+        if dpr != 1.0 and QApplication.platformName() == "windows":
+            # Win32 的挂耳位置已经对齐到物理像素，避免再按 Qt 整数坐标反推。
+            from win32gui import GetWindowRect
+            gx, gy, _, _ = GetWindowRect(int(self.winId()))
+            frame = QRectF((physical.left - gx) / dpr, (physical.top - gy) / dpr,
+                           physical.width / dpr, physical.height / dpr)
+            if joined:
+                rail_y = (GetWindowRect(int(rail.winId()))[1] - gy) / dpr
+
+        if joined:
+            x = frame.left() - rail.width() if left else frame.right()
+            ear = rail_outline(rail.width(), rail.height(), left=left, collapsed=rail._collapsed)
+            outline = frame_outline(frame, ear.translated(x, rail_y), left=left)
+        else:
+            outline = QPainterPath()
+            outline.addRoundedRect(frame, 8.0, 8.0)
+        rail.set_joined_outline(joined)
+        if self._frame != frame or self._outline != outline:
+            self._frame, self._outline = frame, outline
             self.update()
 
     def _ensure_win32_clickthrough(self):
@@ -199,46 +232,11 @@ class _GlowFrame(QWidget):
     def paintEvent(self, event):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
-        x0, y0 = 1.0, 1.0
-        x1, y1 = float(self.width()) - 1.0, float(self.height()) - 1.0
-        rad = 8.0
-        pen = QPen(QBrush(_bp_gradient(x0, y0, x1, y1)), 1.5, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
-        p.setPen(pen)
+        r = self._frame
+        gradient = _bp_gradient(r.left(), r.top(), r.right(), r.bottom())
+        p.setPen(QPen(QBrush(gradient), 1.5, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
         p.setBrush(Qt.NoBrush)
-
-        if not self._notch or self._notch[0] not in ("right", "left"):
-            p.drawRoundedRect(QRectF(x0, y0, x1 - x0, y1 - y0), rad, rad)
-            return
-
-        side, ny0, ny1 = self._notch
-        ny0 = max(y0 + rad, min(ny0, y1 - rad))
-        ny1 = max(ny0, min(ny1, y1 - rad))
-        path = QPainterPath()
-        if side == "right":
-            # 从右侧开口下沿出发 → 底边 → 左边 → 顶边 → 回到右侧开口上沿（开口段不画竖线！）
-            path.moveTo(x1, ny1)
-            path.lineTo(x1, y1 - rad)
-            path.arcTo(QRectF(x1 - 2 * rad, y1 - 2 * rad, 2 * rad, 2 * rad), 0, -90)
-            path.lineTo(x0 + rad, y1)
-            path.arcTo(QRectF(x0, y1 - 2 * rad, 2 * rad, 2 * rad), -90, -90)
-            path.lineTo(x0, y0 + rad)
-            path.arcTo(QRectF(x0, y0, 2 * rad, 2 * rad), 180, -90)
-            path.lineTo(x1 - rad, y0)
-            path.arcTo(QRectF(x1 - 2 * rad, y0, 2 * rad, 2 * rad), 90, -90)
-            path.lineTo(x1, ny0)
-        else:
-            # 左侧开口：从左侧开口上沿出发 → 顶边 → 右边 → 底边 → 回到左侧开口下沿
-            path.moveTo(x0, ny0)
-            path.lineTo(x0, y0 + rad)
-            path.arcTo(QRectF(x0, y0, 2 * rad, 2 * rad), 180, -90)
-            path.lineTo(x1 - rad, y0)
-            path.arcTo(QRectF(x1 - 2 * rad, y0, 2 * rad, 2 * rad), 90, -90)
-            path.lineTo(x1, y1 - rad)
-            path.arcTo(QRectF(x1 - 2 * rad, y1 - 2 * rad, 2 * rad, 2 * rad), 0, -90)
-            path.lineTo(x0 + rad, y1)
-            path.arcTo(QRectF(x0, y1 - 2 * rad, 2 * rad, 2 * rad), -90, -90)
-            path.lineTo(x0, ny1)
-        p.drawPath(path)
+        p.drawPath(self._outline)
 
 
 class _AppleIconBtn(QPushButton):
@@ -434,7 +432,7 @@ class _DockedRail(QWidget):
         self._drag_pos: QPoint | None = None
         self._manual_offset: QPoint | None = None
         self._hovered = False
-        self._grad_span: tuple[float, float, float, float] | None = None  # 与宿主边框对齐的全局渐变映射
+        self._joined_outline = False
 
         self.setWindowTitle("Jev 伴聊")
         # 取消强行 TOPMOST，交由 sync_z_order_with_host 严格绑定在微信所在图层
@@ -495,17 +493,20 @@ class _DockedRail(QWidget):
 
         left = self._side == "left"
         stroke = rail_outline(w, h, left=left, collapsed=self._collapsed)
-        # 填充多覆盖宿主边线 2px，描边只画挂耳外侧。
-        edge = w if left else 0.0
+        # 两个曲线端点就在宿主外沿，直接闭合底色，保留描边开口。
         fill = QPainterPath(stroke)
-        fill.lineTo(edge, h - 0.5)
-        fill.lineTo(edge, 0.5)
         fill.closeSubpath()
         return fill, stroke
 
-    def set_gradient_span(self, span: tuple[float, float, float, float] | None):
-        if self._grad_span != span:
-            self._grad_span = span
+    def align_to_host(self):
+        if (self._side in ("right", "left") and self.devicePixelRatioF() != 1.0
+                and self.isVisible() and self.owner._last_phys_rect is not None
+                and QApplication.platformName() == "windows"):
+            window_track.align_rail_pixels(int(self.winId()), self.owner._last_phys_rect, self._side)
+
+    def set_joined_outline(self, joined: bool):
+        if self._joined_outline != joined:
+            self._joined_outline = joined
             self.update()
 
     def set_glow_enabled(self, on: bool):
@@ -536,9 +537,8 @@ class _DockedRail(QWidget):
             border_pen = QPen(QColor(pal["gray_dot"]), 1.2, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
             p.setPen(border_pen)
             p.drawPath(stroke_path)
-        else:
-            gx0, gy0, gx1, gy1 = self._grad_span or (0.0, 0.0, w, h)
-            border_pen = QPen(QBrush(_bp_gradient(gx0, gy0, gx1, gy1)), 1.5,
+        elif not self._joined_outline:
+            border_pen = QPen(QBrush(_bp_gradient(0.0, 0.0, w, h)), 1.5,
                               Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
             p.setPen(border_pen)
             p.drawPath(stroke_path)
@@ -557,6 +557,10 @@ class _DockedRail(QWidget):
             else:
                 p.drawLine(QPointF(cx + 1.8, cy - 4.0), QPointF(cx - 2.2, cy))
                 p.drawLine(QPointF(cx - 2.2, cy), QPointF(cx + 1.8, cy + 4.0))
+
+        # Windows 上透明图层提交时会重新取整位置。等重绘（包括折叠缩放）完成后再对齐。
+        if self.devicePixelRatioF() != 1.0 and self._side != "inner_right":
+            QTimer.singleShot(0, self, self.align_to_host)
 
     def _sync_size(self):
         if self._collapsed:
@@ -640,7 +644,7 @@ class _DockedRail(QWidget):
         super().leaveEvent(event)
 
     def mousePressEvent(self, event):
-        if event.button() == Qt.LeftButton:
+        if event.button() == Qt.LeftButton and (self._side == "inner_right" or not self.owner._host_hwnd):
             self._drag_pos = event.globalPosition().toPoint() - self.pos()
         super().mousePressEvent(event)
 
@@ -824,6 +828,10 @@ class _LyricsBar(QWidget):
         self._glow_enabled = settings.glow_border()
         self._loading = False
         self._pending_refresh = False
+        self._partial = False
+        self._scene = ""
+        self._toast_retryable = False
+        self._reexpand_after_refresh = False
         self._order: list[int] = []
         self._best_index = 0
         self._scores: list[float | None] = []
@@ -869,7 +877,7 @@ class _LyricsBar(QWidget):
         self.compactBar = QWidget(self.card)
         cl = QHBoxLayout(self.compactBar)
         cl.setContentsMargins(11, 8, 9, 8)
-        cl.setSpacing(8)
+        cl.setSpacing(6)
 
         self.badge = QLabel("★ 推荐", self.compactBar)
         self.badge.setObjectName("moodBadge")
@@ -884,13 +892,14 @@ class _LyricsBar(QWidget):
         self.primaryLabel.mousePressEvent = self._on_primary_click  # type: ignore[method-assign]
         cl.addWidget(self.primaryLabel, 1, Qt.AlignVCenter)
 
-        self.refreshBtn = QPushButton("↻ 刷新", self.compactBar)
+        self.refreshBtn = QPushButton("↻ 换一批", self.compactBar)
         self.refreshBtn.setObjectName("refreshPill")
+        self.refreshBtn.setProperty("pending", "false")
         self.refreshBtn.setFixedHeight(24)
         self.refreshBtn.setCursor(Qt.PointingHandCursor)
         self.refreshBtn.setFocusPolicy(Qt.NoFocus)
-        self.refreshBtn.setToolTip("群里有新消息，点击按最新语境刷新建议")
-        self.refreshBtn.clicked.connect(owner._trigger_manual_refresh)
+        self.refreshBtn.setToolTip("不满意这批建议？点击换一批不同说法")
+        self.refreshBtn.clicked.connect(self._on_compact_refresh_click)
         self.refreshBtn.hide()
         cl.addWidget(self.refreshBtn, 0, Qt.AlignVCenter)
 
@@ -922,14 +931,17 @@ class _LyricsBar(QWidget):
         exp_head.setSpacing(5)
         self.headerLabel = QLabel("3 条建议 · 点击填入", self.expandedPanel)
         self.headerLabel.setObjectName("popoverHeader")
+        self.headerLabel.setMinimumWidth(0)
         exp_head.addWidget(self.headerLabel, 1)
 
-        self.expRefreshBtn = QPushButton("↻ 刷新", self.expandedPanel)
+        self.expRefreshBtn = QPushButton("↻ 换一批", self.expandedPanel)
         self.expRefreshBtn.setObjectName("refreshPill")
+        self.expRefreshBtn.setProperty("pending", "false")
         self.expRefreshBtn.setFixedHeight(20)
         self.expRefreshBtn.setCursor(Qt.PointingHandCursor)
         self.expRefreshBtn.setFocusPolicy(Qt.NoFocus)
-        self.expRefreshBtn.clicked.connect(owner._trigger_manual_refresh)
+        self.expRefreshBtn.setToolTip("不满意这批建议？点击换一批不同说法")
+        self.expRefreshBtn.clicked.connect(self._on_expanded_refresh_click)
         self.expRefreshBtn.hide()
         exp_head.addWidget(self.expRefreshBtn)
 
@@ -964,6 +976,90 @@ class _LyricsBar(QWidget):
     def _on_primary_click(self, event):
         if event.button() == Qt.LeftButton:
             self._fill_primary()
+
+    def _on_compact_refresh_click(self):
+        self._reexpand_after_refresh = False
+        self.owner._trigger_manual_refresh()
+
+    def _on_expanded_refresh_click(self):
+        self._reexpand_after_refresh = True
+        self.owner._trigger_manual_refresh()
+
+    def _set_pill_pending(self, btn: QPushButton, pending: bool):
+        flag = "true" if pending else "false"
+        if btn.property("pending") != flag:
+            btn.setProperty("pending", flag)
+            btn.style().unpolish(btn)
+            btn.style().polish(btn)
+
+    def _sync_refresh_buttons(self):
+        if self._loading:
+            for btn in (self.refreshBtn, self.expRefreshBtn):
+                btn.setEnabled(False)
+                btn.hide()
+                self._set_pill_pending(btn, False)
+            return
+        if self._toast_text:
+            self.expRefreshBtn.setEnabled(False)
+            self.expRefreshBtn.hide()
+            self._set_pill_pending(self.expRefreshBtn, False)
+            if self._toast_retryable:
+                self.refreshBtn.setText("↻ 重试")
+                self.refreshBtn.setToolTip("点击重新生成建议")
+                self._set_pill_pending(self.refreshBtn, True)
+                self.refreshBtn.setEnabled(True)
+                self.refreshBtn.show()
+            else:
+                self.refreshBtn.setEnabled(False)
+                self.refreshBtn.hide()
+                self._set_pill_pending(self.refreshBtn, False)
+            return
+        has_cands = bool(self.owner.cands) and bool(self.owner._current) and bool(self._order)
+        if not has_cands:
+            for btn in (self.refreshBtn, self.expRefreshBtn):
+                btn.setEnabled(False)
+                btn.hide()
+                self._set_pill_pending(btn, False)
+            return
+        if self._pending_refresh:
+            tip = "群里有新消息，点击按最新语境刷新建议"
+            self.refreshBtn.setText("↻ 新消息")
+            self.expRefreshBtn.setText("↻ 新消息 · 刷新")
+            for btn in (self.refreshBtn, self.expRefreshBtn):
+                btn.setToolTip(tip)
+                self._set_pill_pending(btn, True)
+                btn.setEnabled(True)
+                btn.show()
+            return
+        if self._partial:
+            for btn in (self.refreshBtn, self.expRefreshBtn):
+                btn.setEnabled(False)
+                btn.hide()
+                self._set_pill_pending(btn, False)
+            return
+        in_moments = self._scene == "moments" or self.owner.current_chat() == settings.MOMENTS_TITLE
+        tip = ("不满意这批评论？点击按当前动态换一批不同说法" if in_moments
+               else "不满意这批建议？点击换一批不同说法")
+        for btn in (self.refreshBtn, self.expRefreshBtn):
+            btn.setText("↻ 换一批")
+            btn.setToolTip(tip)
+            self._set_pill_pending(btn, False)
+            btn.setEnabled(True)
+            btn.show()
+
+    def reset_transient(self):
+        self._hover_open_timer.stop()
+        self._hover_close_timer.stop()
+        self._toast_timer.stop()
+        self._loading = False
+        self._pending_refresh = False
+        self._partial = False
+        self._toast_text = ""
+        self._toast_retryable = False
+        self._reexpand_after_refresh = False
+        self._expanded = False
+        self._pinned = False
+        self._sync_refresh_buttons()
 
     def set_theme(self, mode: str):
         self._theme = mode
@@ -1020,15 +1116,19 @@ class _LyricsBar(QWidget):
         card_border = pal["border"] if self._glow_enabled else pal["border_subtle"]
         primary_row_bg = "rgba(59, 130, 246, 20)" if self._theme == "light" else "rgba(99, 102, 241, 38)"
         primary_row_hover = "rgba(59, 130, 246, 32)" if self._theme == "light" else "rgba(99, 102, 241, 56)"
+        pending_border = "rgba(59, 130, 246, 84)" if self._theme == "light" else "rgba(96, 165, 250, 110)"
         self.card.setStyleSheet(
             f"QFrame#lyricsCard {{ background: {pal['pill_bg']}; border: 1px solid {card_border}; border-radius: {radius}px; }}"
             f"QLabel#moodBadge {{ background: {badge_bg}; color: {badge_fg}; border-radius: 11px; "
             f"padding: 0 9px; font-size: 11px; font-weight: 500; }}"
             f"QLabel#primaryLineText {{ color: {pal['text_strong']}; font-size: 13px; font-weight: 400; background: transparent; }}"
             f"QLabel#popoverHeader {{ color: {pal['muted']}; font-size: 11px; font-weight: 500; background: transparent; }}"
-            f"QPushButton#refreshPill {{ background: {pal['mibo_bg']}; color: {pal['active_fg']}; "
-            f"border: none; border-radius: 9px; padding: 0 9px; font-size: 11px; font-weight: 500; }}"
-            f"QPushButton#refreshPill:hover {{ background: {_INDIGO}; color: #ffffff; }}"
+            f"QPushButton#refreshPill {{ background: {pal['hover_css']}; color: {pal['text']}; "
+            f"border: 1px solid {pal['border_subtle']}; border-radius: 9px; padding: 0 8px; font-size: 11px; font-weight: 500; }}"
+            f"QPushButton#refreshPill:hover {{ background: {_INDIGO}; color: #ffffff; border-color: {_INDIGO}; }}"
+            f"QPushButton#refreshPill[pending=\"true\"] {{ background: {pal['mibo_bg']}; color: {pal['active_fg']}; "
+            f"border: 1px solid {pending_border}; font-weight: 600; }}"
+            f"QPushButton#refreshPill[pending=\"true\"]:hover {{ background: {_INDIGO}; color: #ffffff; border-color: {_INDIGO}; }}"
             f"QPushButton#expandPill {{ background: {pal['hover_css']}; color: {pal['muted']}; "
             f"border: none; border-radius: 9px; padding: 0 9px; font-size: 11px; }}"
             f"QPushButton#expandPill:hover {{ color: {pal['text_strong']}; }}"
@@ -1050,6 +1150,8 @@ class _LyricsBar(QWidget):
             item = self.rowsWrap.takeAt(0)
             w = item.widget()
             if w is not None:
+                # deleteLater 要等事件循环，先让旧建议立即停止显示和接收点击。
+                w.hide()
                 w.deleteLater()
 
     def _sync_exact_height(self):
@@ -1073,12 +1175,13 @@ class _LyricsBar(QWidget):
         self._pinned = False
         self._expanded = False
         self._pending_refresh = False
+        self._partial = False
         self._toast_text = ""
+        self._toast_retryable = False
         self._clear_rows()
         self.expandedPanel.hide()
         self.compactBar.show()
-        self.refreshBtn.hide()
-        self.expRefreshBtn.hide()
+        self._sync_refresh_buttons()
         self._badge_level = "busy"
         self.badge.setText("● 整理中")
         self.badge.setToolTip("")
@@ -1090,15 +1193,17 @@ class _LyricsBar(QWidget):
 
     def set_pending_refresh(self, pending: bool):
         self._pending_refresh = bool(pending) and not self._loading and bool(self.owner.cands)
-        self.refreshBtn.setVisible(self._pending_refresh)
-        self.expRefreshBtn.setVisible(self._pending_refresh)
+        self._sync_refresh_buttons()
         if self.isVisible():
             self._sync_exact_height()
 
-    def show_toast(self, text: str, level: str = "normal", duration_ms: int = 1500, hide_after: bool = True):
+    def show_toast(self, text: str, level: str = "normal", duration_ms: int = 1500,
+                   hide_after: bool = True, show_retry: bool = False):
         self._hover_open_timer.stop()
         self._loading = False
         self._toast_text = text
+        self._toast_retryable = bool(show_retry)
+        self._reexpand_after_refresh = False
         self._expanded = False
         self._pinned = False
         self.expandedPanel.hide()
@@ -1109,8 +1214,7 @@ class _LyricsBar(QWidget):
         self.primaryLabel.setToolTip("")
         self.primaryLabel.setText(text)
         self.expandBtn.hide()
-        self.refreshBtn.hide()
-        self.expRefreshBtn.hide()
+        self._sync_refresh_buttons()
         self._apply_style()
         self._sync_exact_height()
         self._toast_timer.stop()
@@ -1120,18 +1224,20 @@ class _LyricsBar(QWidget):
 
     def _clear_toast(self):
         self._toast_text = ""
+        self._toast_retryable = False
         if getattr(self, "_hide_after_toast", True):
             self.hide()
             self.owner._refresh_recall_pill()
-        elif self.owner.cands:
+        elif self.owner.cands and self._order and self.owner._current:
             self.render_current()
+        else:
+            self.hide()
+            self.owner._refresh_recall_pill()
 
-    def set_results(self, order: list[int], best_index: int, scores: list[float | None],
-                    summary_line: str, header_hint: str, badge_text: str, badge_level: str,
-                    preserve_expand: bool = False):
-        self._toast_timer.stop()
-        self._loading = False
-        self._toast_text = ""
+    def stage_results(self, order: list[int], best_index: int, scores: list[float | None],
+                      summary_line: str, header_hint: str, badge_text: str, badge_level: str,
+                      *, partial: bool = False, scene: str = "", pending_refresh: bool = False):
+        """仅回填结果状态供提示结束后恢复展示，不立刻覆盖当前错误提示。"""
         self._order = list(order)
         self._best_index = best_index
         self._scores = list(scores)
@@ -1139,11 +1245,32 @@ class _LyricsBar(QWidget):
         self._header_hint = header_hint
         self._badge_text = badge_text
         self._badge_level = badge_level
+        self._partial = bool(partial)
+        self._scene = str(scene or "")
+        self._pending_refresh = bool(pending_refresh)
+
+    def set_results(self, order: list[int], best_index: int, scores: list[float | None],
+                    summary_line: str, header_hint: str, badge_text: str, badge_level: str,
+                    preserve_expand: bool = False, partial: bool = False, scene: str = "",
+                    pending_refresh: bool = False):
+        self._toast_timer.stop()
+        self._loading = False
+        self._toast_text = ""
+        self._toast_retryable = False
+        self.stage_results(
+            order, best_index, scores, summary_line, header_hint, badge_text, badge_level,
+            partial=partial, scene=scene, pending_refresh=pending_refresh,
+        )
         if not preserve_expand:
-            self._pinned = False
-            self._expanded = False
-        self.refreshBtn.hide()
-        self.expRefreshBtn.hide()
+            if self._reexpand_after_refresh and not self._partial and len(self._order) > 1:
+                self._expanded = True
+                self._pinned = True
+                self._reexpand_after_refresh = False
+            else:
+                self._pinned = False
+                self._expanded = False
+                if not self._partial:
+                    self._reexpand_after_refresh = False
         self.render_current()
 
     def render_current(self):
@@ -1162,6 +1289,7 @@ class _LyricsBar(QWidget):
         self.headerLabel.setToolTip(self._summary_line)
         self.expandBtn.setVisible(len(self._order) > 1)
         self._update_expand_label()
+        self._sync_refresh_buttons()
         self._rebuild_rows()
         self.compactBar.setVisible(not self._expanded)
         self.expandedPanel.setVisible(self._expanded)
@@ -1231,6 +1359,10 @@ class _LyricsBar(QWidget):
 
     def _dismiss(self):
         self._pinned = False
+        self._reexpand_after_refresh = False
+        self._toast_timer.stop()
+        self._toast_text = ""
+        self._toast_retryable = False
         self.set_expanded(False)
         self.hide()
         self.owner._user_dismissed_lyrics = True
@@ -1427,22 +1559,28 @@ class Overlay:
             and self._capture_on
             and glow_on
             and self._host_rect_logical is not None
+            and self._last_phys_rect is not None
         )
         if want:
-            r = self._host_rect_logical
-            self.glow.setGeometry(r.left - 1, r.top - 1, r.width + 2, r.height + 2)
-            if not self.glow.isVisible():
-                self.glow.show()
+            self.glow.fit_to_host(self._host_rect_logical, self._last_phys_rect, self.rail)
         else:
+            self.rail.set_joined_outline(False)
             self.glow.hide()
 
     # ---------- 微信窗口定位与全场景边界自适应 ----------
     def set_host_hwnd(self, hwnd: int | None):
         self._host_hwnd = hwnd
         self._last_phys_rect = None
-        if not hwnd:
-            self.glow.hide()
-        self._reposition_windows(force=True)
+        self._host_visible = False
+        self._host_rect_logical = None
+        self.glow.hide()
+        self.rail.hide()
+        self.lyrics.hide()
+        if hwnd:
+            self._track_host()
+        elif self.tray is None:
+            self._position_fallback()
+            self.rail.show()
 
     def set_host_area(self, area: tuple | None):
         self._host_area = area
@@ -1465,17 +1603,19 @@ class Overlay:
         for scr in self.app.screens():
             g = scr.geometry()
             dpr = scr.devicePixelRatio() or 1.0
-            sx0, sy0 = int(g.left() * dpr), int(g.top() * dpr)
-            sx1, sy1 = sx0 + int(g.width() * dpr), sy0 + int(g.height() * dpr)
-            if sx0 <= cx <= sx1 and sy0 <= cy <= sy1:
+            # Windows 上 Qt 保留显示器的物理原点，仅缩放屏内距离。
+            sx0, sy0 = g.left(), g.top()
+            sx1, sy1 = sx0 + round(g.width() * dpr), sy0 + round(g.height() * dpr)
+            if sx0 <= cx < sx1 and sy0 <= cy < sy1:
                 chosen = scr
                 break
         dpr = chosen.devicePixelRatio() or 1.0
+        ox, oy = chosen.geometry().left(), chosen.geometry().top()
         ag = chosen.availableGeometry()
         screen_rc = window_track.Rect(ag.left(), ag.top(), ag.left() + ag.width(), ag.top() + ag.height())
         win_rc = window_track.Rect(
-            round(phys.left / dpr), round(phys.top / dpr),
-            round(phys.right / dpr), round(phys.bottom / dpr),
+            ox + round((phys.left - ox) / dpr), oy + round((phys.top - oy) / dpr),
+            ox + round((phys.right - ox) / dpr), oy + round((phys.bottom - oy) / dpr),
         )
         return win_rc, screen_rc, dpr
 
@@ -1493,7 +1633,8 @@ class Overlay:
         if not self._host_hwnd or not self._host_visible:
             return
         hwnds = []
-        for w in (self.lyrics, self.rail, self.glow):
+        # 穿透层在挂耳底色上方，保证描边的内半边可见。
+        for w in (self.lyrics, self.glow, self.rail):
             try:
                 if w.isVisible():
                     hwnds.append(int(w.winId()))
@@ -1539,35 +1680,20 @@ class Overlay:
         win_rc, screen_rc, dpr = self._phys_to_logical(self._last_phys_rect)
         self._host_rect_logical = win_rc
 
-        rp = window_track.compute_rail_placement(win_rc, screen_rc, self.rail.width(), self.rail.height())
+        old_height = self.rail.height()
+        rp = window_track.compute_rail_placement(win_rc, screen_rc, self.rail.width(), old_height)
         self.rail.set_side(rp.side)
+        if self.rail.height() != old_height:
+            rp = window_track.compute_rail_placement(win_rc, screen_rc, self.rail.width(), self.rail.height())
         if rp.side == "inner_right" and self.rail._manual_offset is not None:
             mx = max(screen_rc.left + 6, min(win_rc.left + self.rail._manual_offset.x(),
                                              screen_rc.right - self.rail.width() - 6))
             my = max(screen_rc.top + 6, min(win_rc.top + self.rail._manual_offset.y(),
                                             screen_rc.bottom - self.rail.height() - 6))
             self.rail.move(mx, my)
-            rail_x, rail_y = mx, my
         else:
             self.rail.move(rp.x, rp.y)
-            rail_x, rail_y = rp.x, rp.y
-
-        # 让 _GlowFrame 在侧耳衔接段留出精确开口，且侧耳复用与 _GlowFrame 同坐标系的蓝紫渐变
-        if rp.side in ("right", "left") and self.rail.isVisible():
-            glow_top = win_rc.top - 1
-            notch_y0 = float(rail_y - glow_top) + 0.5
-            notch_y1 = float(rail_y + self.rail.height() - glow_top) - 0.5
-            self.glow.set_notch((rp.side, notch_y0, notch_y1))
-            # 将微信边框的渐变坐标 (win_rc.left..win_rc.right, win_rc.top..win_rc.bottom) 映射到侧耳局部坐标
-            self.rail.set_gradient_span((
-                float(win_rc.left - rail_x),
-                float(win_rc.top - rail_y),
-                float(win_rc.right - rail_x),
-                float(win_rc.bottom - rail_y),
-            ))
-        else:
-            self.glow.set_notch(None)
-            self.rail.set_gradient_span(None)
+            self.rail.align_to_host()
 
         self._refresh_glow_visibility()
 
@@ -1671,6 +1797,8 @@ class Overlay:
         if self.tray is not None:
             if not self._capture_on:
                 st = "全局采集已暂停"
+            elif not self._host_hwnd:
+                st = "等待聊天窗口"
             elif in_moments:
                 st = "评论建议已关闭" if muted_reply else "评论建议已开启"
             elif chat and muted_reply:
@@ -1693,8 +1821,11 @@ class Overlay:
         if show_recall:
             self.rail.recallBtn.setText(f"{len(self.cands)}条")
             self.rail.recallBtn.setToolTip("点击重新展开刚才的回复建议")
+        old_height = self.rail.height()
         self.rail.recallBtn.setVisible(show_recall)
         self.rail._sync_size()
+        if self.rail.height() != old_height and self._host_visible and self._last_phys_rect:
+            self._reposition_windows()
 
     def _toggle_chat_companion_from_rail(self):
         """挂耳「伴聊」按钮：按当前会话切换伴聊开/关并持久化记住（若全局采集已暂停则先恢复全局采集）。"""
@@ -1854,8 +1985,7 @@ class Overlay:
             self._busy = False
             self._current = False
             self.cands = []
-            self.lyrics.set_pending_refresh(False)
-            self.lyrics.set_expanded(False)
+            self.lyrics.reset_transient()
             self.lyrics.hide()
         else:
             self._user_dismissed_lyrics = False
@@ -1871,9 +2001,14 @@ class Overlay:
             self.on_target_change(chat, name)
 
     def _trigger_manual_refresh(self):
+        if self._busy or self.lyrics._loading or not self._capture_on:
+            return
+        chat = self.current_chat()
+        if not chat or settings.is_chat_reply_muted(chat):
+            return
         self.lyrics.set_pending_refresh(False)
         if self.on_manual_refresh:
-            self.on_manual_refresh(self.current_chat())
+            self.on_manual_refresh(chat)
 
     def _recall_lyrics(self):
         if self.cands:
@@ -1973,25 +2108,26 @@ class Overlay:
         self._capture_on = bool(on)
         if not self._capture_on:
             self._busy = False
-            self.lyrics.set_pending_refresh(False)
-            self.lyrics.set_expanded(False)
+            self.lyrics.reset_transient()
             self.lyrics.hide()
         self._refresh_rail_buttons()
         if not on and reason:
             self.log(reason)
 
-    def set_busy(self, busy: bool):
+    def set_busy(self, busy: bool, text: str | None = None):
         self._busy = bool(busy)
         if busy:
             self.invalidate_replies()
             if self._should_show_lyrics():
                 self._user_dismissed_lyrics = False
-                load_txt = ("正在看这条朋友圈并整理评论…" if self.current_chat() == "朋友圈"
-                            else "正在结合语境整理回复…")
+                load_txt = text or ("正在看这条朋友圈并整理评论…" if self.current_chat() == "朋友圈"
+                                    else "正在结合语境整理回复…")
                 self.lyrics.set_loading(load_txt)
                 self._show_lyrics_bar()
         else:
-            if not self.cands and self.lyrics.isVisible() and not self.lyrics._toast_text:
+            self.lyrics._loading = False
+            self.lyrics._sync_refresh_buttons()
+            if (not self.cands or not self._current) and self.lyrics.isVisible() and not self.lyrics._toast_text:
                 self.lyrics.hide()
                 self._refresh_recall_pill()
 
@@ -1999,29 +2135,73 @@ class Overlay:
         self._current = False
         self._refresh_recall_pill()
 
-    def set_status(self, text, kind: str = "idle"):
+    def set_status(self, text, kind: str = "idle", *, retryable: bool = False,
+                   restore_result: dict | None = None, pending_refresh: bool = False):
         msg = text() if callable(text) else T(text)
         if kind == "error":
             self._busy = False
             if self._should_show_lyrics():
-                self.lyrics.show_toast(msg, level="danger", duration_ms=3200, hide_after=True)
+                prepared = self._prepare_result(restore_result) if restore_result else None
+                if prepared is not None:
+                    self.cands = prepared["cands"]
+                    self._current = True
+                    self.lyrics.stage_results(
+                        prepared["order"], prepared["best"], prepared["scores"],
+                        prepared["summary_line"], prepared["header_hint"],
+                        prepared["badge_text"], prepared["badge_level"],
+                        partial=prepared["partial"], scene=prepared["scene"],
+                        pending_refresh=pending_refresh,
+                    )
+                    self.lyrics.show_toast(msg, level="danger", duration_ms=3200,
+                                           hide_after=False, show_retry=retryable)
+                else:
+                    self.lyrics.show_toast(msg, level="danger", duration_ms=3200,
+                                           hide_after=True, show_retry=retryable)
                 self._show_lyrics_bar(force_toast=True)
-        elif kind == "warning" and ("密钥" in msg or "模型" in msg):
+        elif kind == "warning" and ("密钥" in msg or "模型" in msg or "CLI" in msg):
             if self._should_show_lyrics():
-                self.lyrics.show_toast(msg, level="warn", duration_ms=3200, hide_after=True)
+                keep_existing = bool(self.cands and self._current)
+                self.lyrics.show_toast(msg, level="warn", duration_ms=3200, hide_after=not keep_existing)
                 self._show_lyrics_bar(force_toast=True)
         elif "你已回复" in msg:
+            self.lyrics.reset_transient()
             self.lyrics.hide()
             self._refresh_recall_pill()
 
-    def log(self, line):
+    @staticmethod
+    def _feed_text(line):
         if isinstance(line, str):
             text = line
         else:
             who, name, body, ts = line
             speaker = (name or T("对方")) if who == "her" else T("我")
+            # 用 Qt 行分隔符保留段落，一个气泡只占一条记录，达到上限时整条淘汰。
+            body = body.replace("\r\n", "\n").replace("\n", "\u2028")
             text = f"{ts}  {speaker}: {body}"
-        self.settings_win.feed.appendPlainText(text)
+        return text
+
+    def log(self, line):
+        self.settings_win.feed.appendPlainText(self._feed_text(line))
+
+    def show_timeline(self, chat, entries):
+        """补录内容按消息顺序插入；正常来信只追加，避免每次刷新整份记录。"""
+        today = datetime.now().date()
+        lines = [(*e.message, e.display_time(today)) for e in entries[-_LOG_LINES:]]
+        previous = self.feeds.get(chat, [])
+        self.feeds[chat] = lines
+        self.counts[chat] = len(entries)
+        self.hers[chat] = next((e.message[2] for e in reversed(entries) if e.message[0] == "her"), "")
+        if chat != self._shown or lines == previous:
+            return
+        if previous and lines[:len(previous)] == previous:
+            for entry in lines[len(previous):]:
+                self.log(entry)
+            return
+        feed = self.settings_win.feed
+        bar = feed.verticalScrollBar()
+        distance = bar.maximum() - bar.value()
+        feed.setPlainText("\n".join(self._feed_text(entry) for entry in lines))
+        bar.setValue(max(0, bar.maximum() - distance))
 
     def log_message(self, who, text, name="", timestamp=None, chat=None):
         chat = chat or self._shown
@@ -2043,13 +2223,15 @@ class Overlay:
         self._chat = title
         self._shown = title
         if changed:
+            self._busy = False
             self._user_dismissed_lyrics = False
-            self.lyrics.set_pending_refresh(False)
+            self.lyrics.reset_transient()
             self.settings_win.feed.clear()
             for entry in self.feeds.get(title, []):
                 self.log(entry)
             self._refresh_rail_buttons()
             self.settings_win.refresh_sync_summary()
+            self.settings_win.refresh_persona_summary()
             cached = self.result_of(title) if title and self.result_of else None
             self.show_cached(cached)
 
@@ -2062,25 +2244,22 @@ class Overlay:
         else:
             self.cands = []
             self._current = False
+            self.lyrics.reset_transient()
             self.lyrics.hide()
             self._refresh_recall_pill()
 
-    def show(self, result: dict):
-        self.cands = list(result.get("candidates") or [])
-        self._busy = False
-        self._current = bool(self.cands)
-        if not self.cands:
-            self.lyrics.hide()
-            self._refresh_recall_pill()
-            return
+    def _prepare_result(self, result: dict) -> dict | None:
+        cands = list((result or {}).get("candidates") or [])
+        if not cands:
+            return None
         best = result.get("best_index", 0)
-        if best not in range(len(self.cands)):
+        if best not in range(len(cands)):
             best = 0
         raw_scores = result.get("scores") or []
-        scores = [raw_scores[i] if i < len(raw_scores) else None for i in range(len(self.cands))]
+        scores = [raw_scores[i] if i < len(raw_scores) else None for i in range(len(cands))]
         if not any(scores):
-            scores = [None] * len(self.cands)
-        order = sorted(range(len(self.cands)), key=lambda i: (i != best, -(scores[i] or 0), i))
+            scores = [None] * len(cands)
+        order = sorted(range(len(cands)), key=lambda i: (i != best, -(scores[i] or 0), i))
 
         answers = result.get("answers") or {}
         action_txt = _choice(answers, "best_action")
@@ -2113,29 +2292,59 @@ class Overlay:
             header_hint = f"⚠ 紧张度 {score:.0f}/9 · 建议：{action_txt}"
         elif valid_score and score >= 4:
             badge_level = "warn"
-            badge_text = f"● 留意"
+            badge_text = "● 留意"
             header_hint = f"● {intent_txt} · 建议：{action_txt}"
         elif result.get("scene") == "moments":
             badge_level = "normal"
             badge_text = f"✦ 回 {reply_to}" if reply_to else "✦ 评这条"
             mode_tag = "看图" if result.get("used_vision") else "文字"
             header_hint = (f"回复 {reply_to} · 点击填入评论框（{mode_tag}）" if reply_to
-                           else f"{len(self.cands)} 条朋友圈评论 · 点击填入评论框（{mode_tag}）")
+                           else f"{len(cands)} 条朋友圈评论 · 点击填入评论框（{mode_tag}）")
         elif result.get("partial"):
             badge_level = "normal"
             badge_text = "✦ 补齐中" if result.get("filling") else "✦ 推荐"
             progress = "补齐中" if result.get("filling") else "排序中"
-            header_hint = f"{len(self.cands)} 条建议 · 点击直接填入（{progress}…）"
+            header_hint = f"{len(cands)} 条建议 · 点击直接填入（{progress}…）"
         else:
             badge_level = "normal"
             badge_text = f"★ {round(top_score * 100)}%" if top_score is not None else "★ 推荐"
             header_hint = (f"回复给 {reply_to} · 点击填入" if reply_to
-                           else f"{len(self.cands)} 条建议 · 点击直接填入")
+                           else f"{len(cands)} 条建议 · 点击直接填入")
+
+        return {
+            "cands": cands,
+            "order": order,
+            "best": best,
+            "scores": scores,
+            "summary_line": summary_line,
+            "header_hint": header_hint,
+            "badge_text": badge_text,
+            "badge_level": badge_level,
+            "partial": bool(result.get("partial")),
+            "scene": str(result.get("scene") or ""),
+        }
+
+    def show(self, result: dict):
+        prepared = self._prepare_result(result)
+        self._busy = False
+        if prepared is None:
+            self.cands = []
+            self._current = False
+            self.lyrics.reset_transient()
+            self.lyrics.hide()
+            self._refresh_recall_pill()
+            return
+        self.cands = prepared["cands"]
+        self._current = True
 
         # 若是从极速首稿升级为最终排序结果，保留用户当前的展开状态不突然合上
         preserve = self.lyrics.isVisible() and not self.lyrics._loading and self.lyrics._expanded
-        self.lyrics.set_results(order, best, scores, summary_line, header_hint,
-                                badge_text, badge_level, preserve_expand=preserve)
+        self.lyrics.set_results(
+            prepared["order"], prepared["best"], prepared["scores"],
+            prepared["summary_line"], prepared["header_hint"],
+            prepared["badge_text"], prepared["badge_level"],
+            preserve_expand=preserve, partial=prepared["partial"], scene=prepared["scene"],
+        )
         if self._should_show_lyrics() and not self._user_dismissed_lyrics:
             self._show_lyrics_bar()
         else:

@@ -9,11 +9,15 @@ from __future__ import annotations
 import json
 import os
 import re
+from collections import OrderedDict
 from datetime import datetime
-from itertools import count
 from typing import Callable
 
 from app import settings
+from app.chatapps import split_title
+from app.history_resume import replayed_rows, skip_replayed_prefix
+from app.log_order import LogOrder
+from app.timeline import Batch
 
 _INVALID_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]+')
 _RESERVED_NAMES = frozenset(
@@ -21,11 +25,22 @@ _RESERVED_NAMES = frozenset(
     | {f"COM{i}" for i in range(1, 10)}
     | {f"LPT{i}" for i in range(1, 10)}
 )
+_APP_FOLDERS = {"qq": "QQ", "feishu": "飞书", "kakaotalk": "KakaoTalk"}
+_indexes = OrderedDict()
 
 
 def collected_dir() -> str:
     """收集目录：读取 settings.collected_dir()（默认 %USERPROFILE%\\JevChat-collected\\，支持自定义）。"""
     return settings.collected_dir()
+
+
+def app_collected_dir(app_key: str, base_dir: str | None = None) -> str:
+    root = base_dir or collected_dir()
+    key, _, label = app_key.partition(":")
+    folder = _APP_FOLDERS.get(key)
+    if folder and label:
+        return os.path.join(root, folder, sanitize_filename(label))
+    return os.path.join(root, folder) if folder else root
 
 
 def sanitize_filename(chat_name: str) -> str:
@@ -39,28 +54,145 @@ def sanitize_filename(chat_name: str) -> str:
     return cleaned[:120]
 
 
-def chat_file_path(chat_name: str, base_dir: str | None = None) -> str:
+def chat_file_path(chat_name: str, base_dir: str | None = None, *, strict: bool = False) -> str:
     """Windows 文件名可能因截断、替换符号或忽略大小写而重名，按首条记录核对归属。"""
-    root = base_dir or collected_dir()
     title = chat_name.strip()
-    stem = sanitize_filename(title)
-    for number in count(1):
+    app_key, name = split_title(title)
+    root = app_collected_dir(app_key, base_dir)
+    stem = sanitize_filename(name)
+    record_title = name if app_key == "wechat" else title
+    app, _, account = app_key.partition(":")
+    available = None
+    higher = None
+    number = 0
+    while True:
+        if higher is None:
+            number += 1
+        elif higher:
+            number = higher.pop()
+        else:
+            return available
         suffix = "" if number == 1 else f" ({number})"
         path = os.path.join(root, f"{stem}{suffix}.jsonl")
         try:
             with open(path, "rb") as existing:
                 first = existing.readline(1024 * 1024)
             if not first:
-                return path
+                if available is None:
+                    available = path
+                continue
             record = json.loads(first)
         except FileNotFoundError:
-            return path
+            if available is None:
+                available = path
+            # 更名可能腾出无编号的文件名，先检查已有的高编号，避免另起一份。
+            if higher is None:
+                pattern = re.compile(re.escape(stem) + r" \(([1-9]\d*)\)\.jsonl", re.IGNORECASE)
+                try:
+                    with os.scandir(root) as entries:
+                        higher = sorted((int(m[1]) for entry in entries
+                                         if (m := pattern.fullmatch(entry.name)) and int(m[1]) > number),
+                                        reverse=True)
+                except FileNotFoundError:
+                    return available
+            continue
         except ValueError:
-            continue  # 无法确认归属的旧文件保留原样
-        if isinstance(record, dict) and record.get("chat") == title:
+            record = None
+        if not isinstance(record, dict) or not isinstance(record.get("chat"), str):
+            if strict and number == 1:
+                raise ValueError("聊天记录格式异常，请先检查原文件。")
+            continue
+        if (record["chat"] == record_title and record.get("app", "wechat") == app
+                and record.get("account", "") == account):
             return path
 
 
+def replayed_count(chat_name: str, lines: list) -> int:
+    """只在首次采集时检查同步日志，文件不可读时仍正常展示消息。"""
+    try:
+        title = settings.conversation_name(chat_name)
+        if len(lines) >= 2 and title and settings.is_chat_synced(title):
+            return skip_replayed_prefix(chat_file_path(title), title, lines)
+    except (OSError, ValueError):
+        pass
+    return 0
+
+
+def _record(title, who, name, text, stamp):
+    app_key, original_name = split_title(title)
+    record = {
+        "ts": stamp.isoformat(timespec="seconds"),
+        "chat": original_name if app_key == "wechat" else title,
+        "who": "me" if who == "me" else "her",
+        "name": (str(name).strip() if name else "") or None,
+        "text": text,
+    }
+    if app_key != "wechat":
+        record["app"], _, label = app_key.partition(":")
+        if label:
+            record["account"] = label
+    return record
+
+
+def _version(path):
+    try:
+        stat = os.stat(path)
+        return stat.st_ino, stat.st_size, stat.st_mtime_ns
+    except FileNotFoundError:
+        return None
+
+
+@settings._config_transaction
+def collect_batch(chat_name: str, batch: Batch, *, first: bool) -> set[str]:
+    """同一帧一次追加，返回已经在文件中找到的消息 ID。时间校正不改写旧行。"""
+    repeated = set()
+    try:
+        title = settings.conversation_name(chat_name)
+        if not title or not settings.is_chat_synced(title):
+            return repeated
+        path = chat_file_path(title)
+        key = (path, title)
+        # 构建时只留顺序索引，不缓存日志原文。改名、外部修改或写入失败都须重建。
+        version, index = _indexes.pop(key, (None, None))
+        if index is None or version != _version(path):
+            index = LogOrder(path, title)
+        if first or (batch.added and not batch.live):
+            saved, at_end = replayed_rows(path, title, [e.message for e in batch.added],
+                                         [e.stamp.isoformat(timespec="seconds") if e.source == "label" else None
+                                          for e in batch.added])
+            ids = [e.uid for e in batch.added[:len(saved)]]
+            repeated.update(ids)
+            if at_end:
+                index.bind_replay(ids)
+            index.bind_existing({uid: row["msg_id"] for uid, row in zip(ids, saved)
+                                 if isinstance(row.get("msg_id"), str)})
+        for entry in batch.updated + batch.added[:len(repeated)]:
+            if entry.stamp:
+                index.note_time(entry.uid, entry.stamp, entry.source)
+        rows = []
+        for entry in batch.added:
+            if entry.uid in repeated:
+                continue
+            row = _record(title, *entry.message, entry.stamp or entry.captured)
+            row.update(msg_id=entry.uid, time_source=entry.source,
+                       captured_at=entry.captured.isoformat(timespec="seconds"))
+            if entry.before:
+                row["before_ts"] = entry.before.isoformat(timespec="seconds")
+            rows.append(row)
+        if rows:
+            index.assign(rows, batch.order)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "a", encoding="utf-8") as stream:
+                stream.writelines(json.dumps(row, ensure_ascii=False) + "\n" for row in rows)
+        _indexes[key] = (_version(path), index)
+        if len(_indexes) > 4:
+            _indexes.popitem(last=False)
+    except (OSError, ValueError, OverflowError, RecursionError):
+        pass  # 与单条同步一样，文件不可用时不阻断实时识别。
+    return repeated
+
+
+@settings._config_transaction
 def collect(
     chat_name: str,
     who: str,
@@ -83,19 +215,11 @@ def collect(
         if not check(title):
             return False
 
-        target_dir = base_dir or collected_dir()
-        os.makedirs(target_dir, exist_ok=True)
-        path = chat_file_path(title, base_dir=target_dir)
-
-        speaker = str(name).strip() if name else None
-        record = {
-            "ts": datetime.now().astimezone().isoformat(timespec="seconds"),
-            "chat": title,
-            "who": "me" if who == "me" else "her",
-            "name": speaker or None,
-            "text": body,
-        }
+        record = _record(title, who, name, body, datetime.now().astimezone())
         line = json.dumps(record, ensure_ascii=False) + "\n"
+        # 与更名共用配置锁，避免解析旧名后、实际写入前恰好移动了文件。
+        path = chat_file_path(title, base_dir=base_dir)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(path, "a", encoding="utf-8") as f:
             f.write(line)
         return True

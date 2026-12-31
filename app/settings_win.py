@@ -15,13 +15,13 @@ import threading
 from html import escape
 from types import SimpleNamespace
 
-from PySide6.QtCore import QObject, QPointF, QRectF, QSize, QSortFilterProxyModel, QStringListModel, Qt, QTimer, Signal
+from PySide6.QtCore import QObject, QPointF, QRectF, QSize, QSortFilterProxyModel, QStringListModel, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import (
-    QBrush, QColor, QFont, QLinearGradient, QPainter, QPainterPath, QPen, QTextLayout,
+    QBrush, QColor, QDesktopServices, QFont, QLinearGradient, QPainter, QPainterPath, QPen, QTextLayout,
 )
 from PySide6.QtWidgets import (
     QButtonGroup, QCheckBox, QComboBox, QDialog, QFileDialog, QFrame, QGridLayout, QHBoxLayout, QLabel,
-    QLineEdit, QListView, QPlainTextEdit, QPushButton, QSizePolicy, QSpinBox,
+    QLineEdit, QListView, QPlainTextEdit, QPushButton, QScrollArea, QSizePolicy, QSpinBox,
     QStackedWidget, QStyle, QStyledItemDelegate, QVBoxLayout, QWidget,
 )
 from qfluentwidgets import FluentIcon
@@ -97,7 +97,7 @@ _APPLE = {
 
 
 class _Fetched(QObject):
-    done = Signal(object, list, str)
+    done = Signal(object, int, list, str)
 
 
 class _CliWorkerSignal(QObject):
@@ -1376,7 +1376,7 @@ class SettingsWindow(QWidget):
         page = QWidget()
         lay = QVBoxLayout(page)
         lay.setContentsMargins(0, 0, 0, 0)
-        lay.setSpacing(8)
+        lay.setSpacing(6)
 
         self._fetched = _Fetched()
         self._fetched.done.connect(self._models_fetched)
@@ -1396,8 +1396,8 @@ class SettingsWindow(QWidget):
         self.engineOuterGroup = QFrame(page)
         self.engineOuterGroup.setObjectName("engineOuterGroup")
         eg = QVBoxLayout(self.engineOuterGroup)
-        eg.setContentsMargins(7, 7, 7, 7)
-        eg.setSpacing(7)
+        eg.setContentsMargins(7, 6, 7, 6)
+        eg.setSpacing(5)
 
         # ---- 子组 1A：CLI Agent（免 API Key） ----
         self.cliAccCard = QFrame(self.engineOuterGroup)
@@ -1409,7 +1409,7 @@ class SettingsWindow(QWidget):
         cli_hdr = _ClickableHeader(self.cliAccCard)
         cli_hdr.clicked.connect(lambda: self._switch_conn_mode("cli", user_action=True))
         ch = QHBoxLayout(cli_hdr)
-        ch.setContentsMargins(12, 9, 12, 9)
+        ch.setContentsMargins(12, 7, 12, 7)
         ch.setSpacing(9)
         self.cliRadioDot = _RadioDot(cli_hdr)
         ch.addWidget(self.cliRadioDot)
@@ -1422,8 +1422,8 @@ class SettingsWindow(QWidget):
 
         self.cliAccBody = QWidget(self.cliAccCard)
         cb = QVBoxLayout(self.cliAccBody)
-        cb.setContentsMargins(12, 2, 12, 11)
-        cb.setSpacing(8)
+        cb.setContentsMargins(12, 2, 12, 8)
+        cb.setSpacing(6)
 
         sep1 = QFrame(self.cliAccBody)
         sep1.setObjectName("appleHairline")
@@ -1471,12 +1471,12 @@ class SettingsWindow(QWidget):
         self.cliTestBtn.clicked.connect(self._test_selected_cli)
         arow.addWidget(self.cliTestBtn)
 
-        arow.addStretch(1)
         self.cliModelEdit = QLineEdit(self.cliAccBody)
         self.cliModelEdit.setObjectName("appleInput")
-        self.cliModelEdit.setFixedSize(134, 25)
-        self.cliModelEdit.setPlaceholderText("模型覆盖（默认）")
-        arow.addWidget(self.cliModelEdit)
+        self.cliModelEdit.setFixedHeight(25)
+        self.cliModelEdit.setPlaceholderText("默认模型")
+        self.cliModelEdit.setToolTip("输入模型名称可覆盖 CLI 的默认模型")
+        arow.addWidget(self.cliModelEdit, 1)
         cb.addLayout(arow)
 
         self.cliStatusLabel = self._make_lbl("点击「自动检测并连接」自动发现本机已登录 Agent。", "rowSub")
@@ -1496,7 +1496,7 @@ class SettingsWindow(QWidget):
         api_hdr = _ClickableHeader(self.apiAccCard)
         api_hdr.clicked.connect(lambda: self._switch_conn_mode("api", user_action=True))
         ah = QHBoxLayout(api_hdr)
-        ah.setContentsMargins(12, 9, 12, 9)
+        ah.setContentsMargins(12, 7, 12, 7)
         ah.setSpacing(9)
         self.apiRadioDot = _RadioDot(api_hdr)
         ah.addWidget(self.apiRadioDot)
@@ -1526,7 +1526,7 @@ class SettingsWindow(QWidget):
         self.sharedThinkCard = QFrame(self.engineOuterGroup)
         self.sharedThinkCard.setObjectName("sharedThinkCard")
         st_row = QHBoxLayout(self.sharedThinkCard)
-        st_row.setContentsMargins(12, 8, 12, 8)
+        st_row.setContentsMargins(12, 6, 12, 6)
         st_row.setSpacing(10)
         stl = QVBoxLayout()
         stl.setContentsMargins(0, 0, 0, 0)
@@ -1538,7 +1538,7 @@ class SettingsWindow(QWidget):
         st_hdr.addWidget(self._make_lbl("CLI + API 通用", "accentChip"))
         st_hdr.addStretch(1)
         stl.addLayout(st_hdr)
-        stl.addWidget(self._make_lbl("关闭 = 快速模式（Codex / Claude 低推理、API 关思考，秒回）；开启 = 深度推敲（慢但更细）", "rowSub"))
+        stl.addWidget(self._make_lbl("开启后，支持推理的模型会花更多时间思考。", "rowSub"))
         st_row.addLayout(stl, 1)
         self.thinkingSwitch = self._new_toggle(self.sharedThinkCard)
         self.thinkingSwitch.checkedChanged.connect(self._thinking_toggled)
@@ -1548,7 +1548,6 @@ class SettingsWindow(QWidget):
         lay.addWidget(self.engineOuterGroup)
 
         # ===== 大组 2（并列独立）：判断 · Jev（可选） =====
-        lay.addSpacing(4)
         lay.addWidget(self._make_lbl("判断 · Jev（可选）", "sectionLabel"))
         self.jevOuterCard = _GroupCard(page)
 
@@ -1567,16 +1566,16 @@ class SettingsWindow(QWidget):
         j_title_row.addWidget(self.jevStateChip)
         j_title_row.addStretch(1)
         jl.addLayout(j_title_row)
-        jl.addWidget(self._make_lbl("独立于上方起草引擎 · 为 1 对 1 聊天算紧张度与概率排序；关着不调 OpenRouter、响应最快", "rowSub"))
+        jl.addWidget(self._make_lbl("分析单聊情绪并为建议排序。需单独配置密钥，服务商可能收费。", "rowSub"))
         jh.addLayout(jl, 1)
         self.jevEnableSwitch = self._new_toggle(jev_head_w)
         self.jevEnableSwitch.checkedChanged.connect(self._on_jev_enable_toggled)
         jh.addWidget(self.jevEnableSwitch, 0, Qt.AlignVCenter)
-        self.jevOuterCard.add_row(jev_head_w, padding=(14, 9, 14, 9))
+        self.jevOuterCard.add_row(jev_head_w, padding=(14, 8, 14, 8))
 
         self.jevDetailWrap = QWidget(self.jevOuterCard)
         jdl = QVBoxLayout(self.jevDetailWrap)
-        jdl.setContentsMargins(14, 8, 14, 10)
+        jdl.setContentsMargins(14, 2, 14, 9)
         jdl.setSpacing(6)
         jsep = QFrame(self.jevDetailWrap)
         jsep.setObjectName("appleHairline")
@@ -1588,7 +1587,15 @@ class SettingsWindow(QWidget):
 
         lay.addWidget(self.jevOuterCard)
         lay.addStretch(1)
-        self.stack.addWidget(page)
+        # 小窗口或多行错误提示占用更多高度时，保留完整表单和底部保存按钮。
+        scroll = QScrollArea()
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        scroll.setWidget(page)
+        scroll.viewport().setAutoFillBackground(False)
+        page.setAutoFillBackground(False)
+        self.stack.addWidget(scroll)
 
     # ---------- Tab 3: 外观与更新 ----------
     def _build_tab_system(self):
@@ -1672,30 +1679,37 @@ class SettingsWindow(QWidget):
     def _model_row_group(self, box, kind, table):
         """紧凑三栏横排模型配置表单（来源 | 密钥 | 模型 + 获取），自定义来源自动显隐 Base URL。"""
         group = SimpleNamespace(
-            kind=kind, table=table, ids=list(table),
-            keyTitle="判断" if kind == "jev" else "起草",
-            stored_key=lambda k=kind: (settings.jev_key() if k == "jev" else settings.llm_key()),
+            kind=kind, table=table, ids=list(table), revision=0,
         )
         grid = QGridLayout()
         grid.setContentsMargins(0, 2, 0, 0)
         grid.setHorizontalSpacing(8)
         grid.setVerticalSpacing(4)
-        grid.setColumnStretch(0, 10)
-        grid.setColumnStretch(1, 11)
-        grid.setColumnStretch(2, 14)
+        grid.setColumnStretch(0, 8)
+        grid.setColumnStretch(1, 10)
+        grid.setColumnStretch(2, 17)
 
         grid.addWidget(self._make_lbl("来源", "rowSub"), 0, 0)
         key_hdr = QHBoxLayout()
         key_hdr.setContentsMargins(0, 0, 0, 0)
         key_hdr.addWidget(self._make_lbl("API 密钥", "rowSub"))
         key_hdr.addStretch(1)
-        group.keyState = self._make_lbl("", "rowSub")
-        key_hdr.addWidget(group.keyState)
+        if kind == "jev":
+            group.createKey = QPushButton("创建密钥 ↗")
+            group.createKey.setObjectName("keyLink")
+            group.createKey.setCursor(Qt.PointingHandCursor)
+            group.createKey.clicked.connect(self._open_jev_keys)
+            key_hdr.addWidget(group.createKey)
+        else:
+            group.keyState = self._make_lbl("", "rowSub")
+            key_hdr.addWidget(group.keyState)
         grid.addLayout(key_hdr, 0, 1)
         grid.addWidget(self._make_lbl("模型", "rowSub"), 0, 2)
 
         group.providerBox = QComboBox()
         group.providerBox.setObjectName("appleCombo")
+        group.providerBox.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        group.providerBox.setMinimumWidth(128)
         group.providerBox.setFixedHeight(26)
         group.providerBox.addItems([table[i].name for i in group.ids])
         grid.addWidget(group.providerBox, 1, 0)
@@ -1712,11 +1726,13 @@ class SettingsWindow(QWidget):
         mrow.setSpacing(5)
         group.modelBox = QComboBox()
         group.modelBox.setObjectName("appleCombo")
+        group.modelBox.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
         group.modelBox.setEditable(True)
         group.modelBox.setFixedHeight(26)
         mrow.addWidget(group.modelBox, 1)
-        group.fetchButton = QPushButton("获取")
+        group.fetchButton = QPushButton("获取模型")
         group.fetchButton.setObjectName("appleSecondaryBtn")
+        group.fetchButton.setProperty("fetchModels", True)
         group.fetchButton.setFixedHeight(26)
         group.fetchButton.setCursor(Qt.PointingHandCursor)
         group.fetchButton.clicked.connect(lambda: self._fetch_models(group))
@@ -1734,15 +1750,20 @@ class SettingsWindow(QWidget):
             self.baseEdit.setObjectName("appleInput")
             self.baseEdit.setFixedHeight(26)
             self.baseEdit.setPlaceholderText("https://你的服务/v1")
+            self.baseEdit.textEdited.connect(self._base_edited)
             bl.addWidget(self.baseLabel)
             bl.addWidget(self.baseEdit, 1)
             self.baseRowWidget.hide()
             box.addWidget(self.baseRowWidget)
 
         group.status = self._make_lbl("", "rowSub")
+        group.status.setTextFormat(Qt.PlainText)
+        group.status.setWordWrap(True)
         group.status.hide()
         box.addWidget(group.status)
+        group.keyEdit.textChanged.connect(lambda: self._key_changed(group))
         group.providerBox.currentIndexChanged.connect(lambda _: self._provider_changed(group))
+        group.modelBox.currentTextChanged.connect(group.modelBox.setToolTip)
         group.modelBox.currentTextChanged.connect(lambda _: self._refresh_mode_summaries())
         return group
 
@@ -1750,10 +1771,46 @@ class SettingsWindow(QWidget):
     def _provider_of(group):
         return group.ids[max(0, group.providerBox.currentIndex())]
 
+    def _stored_key(self, group):
+        provider = self._provider_of(group)
+        if group.kind == "jev":
+            return settings.jev_key() if provider == settings.jev_provider() else ""
+        if provider != settings.draft_provider():
+            return ""
+        if provider in providers.CUSTOM and self.baseEdit.text().strip() != settings.draft_base_url():
+            return ""
+        return settings.llm_key()
+
+    def _open_jev_keys(self):
+        spec = self.jev.table[self._provider_of(self.jev)]
+        if not QDesktopServices.openUrl(QUrl(spec.keys_url)):
+            self.jev.status.setText(f"未能打开浏览器，请访问 {spec.keys_url}")
+            self.jev.status.setTextInteractionFlags(Qt.TextSelectableByMouse)
+            self.jev.status.show()
+
+    def _key_changed(self, group):
+        group.revision += 1
+        group.status.hide()
+        if group.kind == "jev":
+            self._apply_jev_toggle_ui(self.jevEnableSwitch.isChecked())
+        else:
+            self._refresh_mode_summaries()
+
+    def _base_edited(self):
+        if self.draft.keyEdit.text():
+            self.draft.keyEdit.clear()
+        else:
+            self._key_changed(self.draft)
+        self._sync_model_fields()
+
     def _provider_changed(self, group):
         provider = self._provider_of(group)
         saved = settings.jev_provider() if group.kind == "jev" else settings.draft_provider()
         stored = settings.jev_model() if group.kind == "jev" else settings.draft_model()
+        group.keyEdit.clear()
+        group.revision += 1
+        if group.kind == "draft":
+            self.baseEdit.setText(settings.draft_base_url() if provider == saved else "")
         group.modelBox.clear()
         group.modelBox.setCurrentText(stored if provider == saved else group.table[provider].default)
         group.status.setText("")
@@ -1764,11 +1821,17 @@ class SettingsWindow(QWidget):
         for group in (self.jev, self.draft):
             provider = self._provider_of(group)
             name = group.table[provider].name
-            configured = bool(group.stored_key())
-            group.keyState.setText(T("密钥已存") if configured else T("未填写"))
-            group.keyEdit.setPlaceholderText(
-                T("已保存，留空保留") if configured else T("输入 {name} 密钥").format(name=name)
-            )
+            group.providerBox.setToolTip(name)
+            configured = bool(self._stored_key(group))
+            if group.kind == "jev":
+                group.createKey.setToolTip(f"在浏览器中打开 {name} 的密钥管理页")
+                group.createKey.setAccessibleName(f"前往 {name} 创建密钥")
+            else:
+                group.keyState.setText(T("密钥已存") if configured else T("未填写"))
+            group.keyEdit.setToolTip("使用当前 Windows 用户的环境变量，留空保留原密钥。" if configured
+                                     else f"请粘贴自己的 {name} 密钥。")
+            group.keyEdit.setPlaceholderText("已保存，留空保留" if configured else "粘贴密钥")
+        self._apply_jev_toggle_ui(self.jevEnableSwitch.isChecked())
         custom = self._provider_of(self.draft) in providers.CUSTOM
         self.baseRowWidget.setVisible(custom)
         self._refresh_mode_summaries()
@@ -1779,27 +1842,49 @@ class SettingsWindow(QWidget):
             dp = self._provider_of(self.draft)
             dname = self.draft.table[dp].name
             dmodel = self.draft.modelBox.currentText().strip() or self.draft.table[dp].default
-            if self.draft.stored_key() or self.draft.keyEdit.text().strip():
-                self.apiSummaryLbl.setText(f"{dname} · {dmodel}")
+            pending = bool(self.draft.keyEdit.text().strip())
+            ready = not pending and bool(self._stored_key(self.draft))
+            self.apiSummaryLbl.setText(f"{dname} · {dmodel}" if dmodel else dname)
+            if self._conn_mode != "api":
+                caption = "未启用"
+            elif ready:
+                caption = "● 已配置"
             else:
-                self.apiSummaryLbl.setText(f"{dname} · 待填密钥")
+                caption = "待保存" if pending else "待填密钥"
+            self._set_model_badge(self.apiBadgeLbl, caption, ready and self._conn_mode == "api")
         if hasattr(self, "cliSummaryLbl"):
             spec = cli_agents.CLI_AGENTS.get(self._cli_selected)
             st = self._cli_statuses.get(self._cli_selected)
             if spec:
-                extra = ""
-                if st and not st["logged_in"]:
-                    extra = "（待登录）" if st["installed"] else "（未安装）"
-                self.cliSummaryLbl.setText(f"{spec.name} · {spec.vendor}{extra}")
+                self.cliSummaryLbl.setText(f"{spec.name} · {spec.vendor}")
+                connected = self._conn_mode == "cli" and bool(st and st["logged_in"])
+                if self._conn_mode != "cli":
+                    caption = "未启用"
+                elif not st:
+                    caption = "检测中"
+                elif connected:
+                    caption = "● 已登录"
+                else:
+                    caption = "待登录" if st["installed"] else "未安装"
+                self._set_model_badge(self.cliBadgeLbl, caption, connected)
+
+    def _set_model_badge(self, badge, text, active):
+        badge.setText(text)
+        badge.setObjectName("liveChip" if active else "idleChip")
+        self._repolish(badge)
 
     def _fetch_models(self, group):
         provider = self._provider_of(group)
         custom = group.kind == "draft" and provider in providers.CUSTOM
         base = self.baseEdit.text().strip() if custom else None
-        key = group.keyEdit.text().strip() or group.stored_key()
+        key = group.keyEdit.text().strip() or self._stored_key(group)
         if not key:
-            group.status.setText(T("先填密钥"))
-            group.status.show()
+            if group.kind == "jev":
+                self._apply_jev_toggle_ui(True)
+            else:
+                group.status.setText(T("先填密钥"))
+                group.status.show()
+            group.keyEdit.setFocus()
             return
         if custom and not base:
             group.status.setText(T("先填 Base URL"))
@@ -1808,9 +1893,9 @@ class SettingsWindow(QWidget):
         group.status.setText(T("获取中…"))
         group.status.show()
         group.fetchButton.setEnabled(False)
-        threading.Thread(target=lambda: self._list_models(group, provider, key, base), daemon=True).start()
+        threading.Thread(target=self._list_models, args=(group, group.revision, provider, key, base), daemon=True).start()
 
-    def _list_models(self, group, provider, key, base):
+    def _list_models(self, group, revision, provider, key, base):
         try:
             if group.kind == "jev":
                 models = jev_client.list_models(provider, key)
@@ -1821,11 +1906,13 @@ class SettingsWindow(QWidget):
                     models = [m for m in models if spec.keep(m)]
             reason = "" if models else "未返回模型"
         except Exception as exc:
-            models, reason = [], str(exc)[:100]
-        self._fetched.done.emit(group, models, reason)
+            models, reason = [], jev_client.redact_secrets(str(exc).replace(key, "[已隐藏]"))[:100]
+        self._fetched.done.emit(group, revision, models, reason)
 
-    def _models_fetched(self, group, models, reason):
+    def _models_fetched(self, group, revision, models, reason):
         group.fetchButton.setEnabled(True)
+        if revision != group.revision:
+            return
         if not models:
             group.status.setText(reason or T("获取失败，检查密钥或网络"))
             group.status.show()
@@ -1837,10 +1924,14 @@ class SettingsWindow(QWidget):
             group.modelBox.setCurrentIndex(models.index(current))
         else:
             group.modelBox.setCurrentText(current)
-        group.status.setText(T("共 {count} 个").format(count=len(models)))
+        status = f"共 {len(models)} 个模型"
+        if group.keyEdit.text().strip():
+            status += " · 点击「保存设置」使用新密钥"
+        group.status.setText(status)
         group.status.show()
 
     def _set_group(self, group, provider, model):
+        group.revision += 1
         group.providerBox.blockSignals(True)
         group.providerBox.setCurrentIndex(group.ids.index(provider))
         group.providerBox.blockSignals(False)
@@ -1875,14 +1966,6 @@ class SettingsWindow(QWidget):
         self._repolish(self.cliAccCard)
         self._repolish(self.apiAccCard)
 
-        self.cliBadgeLbl.setText("● 运行中" if is_cli else "未启用")
-        self.cliBadgeLbl.setObjectName("liveChip" if is_cli else "idleChip")
-        self._repolish(self.cliBadgeLbl)
-
-        self.apiBadgeLbl.setText("● 运行中" if not is_cli else "未启用")
-        self.apiBadgeLbl.setObjectName("liveChip" if not is_cli else "idleChip")
-        self._repolish(self.apiBadgeLbl)
-
         if is_cli:
             self._refresh_cli_cards_async(auto_link=False)
 
@@ -1896,7 +1979,7 @@ class SettingsWindow(QWidget):
                 else:
                     self._show_feedback("已展开 CLI Agent，选中已登录的 Agent 或安装登录后即生效。")
             else:
-                if self.draft.stored_key() or self.draft.keyEdit.text().strip():
+                if self._stored_key(self.draft) and not self.draft.keyEdit.text().strip():
                     settings.save(connection_mode_text="api")
                     self._show_feedback(f"已切换为 API Key 直连（{self.draft.table[self._provider_of(self.draft)].name}），立即生效。")
                 else:
@@ -1905,20 +1988,32 @@ class SettingsWindow(QWidget):
 
     def _apply_jev_toggle_ui(self, on: bool):
         self.jevDetailWrap.setVisible(on)
-        self.jevStateChip.setText("● 已开启" if on else "已关闭")
-        self.jevStateChip.setObjectName("liveChip" if on else "idleChip")
-        self._repolish(self.jevStateChip)
+        typed = bool(self.jev.keyEdit.text().strip())
+        stored = bool(self._stored_key(self.jev))
+        active = on and stored and not typed and settings.use_jev()
+        if not on:
+            label = "已关闭"
+        elif active:
+            label = "● 已开启"
+        elif typed or stored:
+            label = "待保存"
+        else:
+            label = "待填密钥"
+            name = self.jev.table[self._provider_of(self.jev)].name.removesuffix(" 直连")
+            self.jev.status.setText(f"登录 {name} 创建密钥，复制后粘贴到上方，再点「保存设置」。")
+            self.jev.status.show()
+        self._set_model_badge(self.jevStateChip, label, active)
 
     def _on_jev_enable_toggled(self, on: bool):
-        self._apply_jev_toggle_ui(on)
         if not on:
             settings.save(use_jev_on=False)
-            self._show_feedback("已关闭判断 · Jev，后续不调用 OpenRouter。")
-        elif self.jev.stored_key() or self.jev.keyEdit.text().strip():
+            self._show_feedback("已关闭判断 · Jev。")
+        elif self._stored_key(self.jev) and not self.jev.keyEdit.text().strip():
             settings.save(use_jev_on=True)
             self._show_feedback("已开启判断 · Jev，将在 1 对 1 聊天叠加紧张度分析与打分排序。")
         else:
-            self._show_feedback("已展开判断 · Jev，请补填密钥后点「保存设置」。")
+            self._show_feedback("")
+        self._apply_jev_toggle_ui(on)
 
     def _apply_cli_statuses(self, statuses: list[dict], auto_link: bool = False):
         self._cli_statuses = {s["id"]: s for s in statuses}
@@ -1948,6 +2043,7 @@ class SettingsWindow(QWidget):
             for aid, btn in self._cli_cards.items():
                 btn.setChecked(aid == best)
             self._sync_cli_action_buttons()
+            self._refresh_mode_summaries()
             st = self._cli_statuses[best]
             settings.save(connection_mode_text="cli", cli_agent_text=best, cli_model_text=self.cliModelEdit.text().strip())
             if st["logged_in"]:
@@ -1984,6 +2080,8 @@ class SettingsWindow(QWidget):
         self._cli_detecting = False
         if statuses:
             self._apply_cli_statuses(statuses, auto_link=auto_link)
+        elif self._conn_mode == "cli":
+            self._set_model_badge(self.cliBadgeLbl, "检测失败", False)
 
     def _select_cli_agent(self, agent_id: str):
         self._cli_selected = agent_id
@@ -2166,6 +2264,10 @@ class SettingsWindow(QWidget):
             f"QPushButton#appleSecondaryBtn {{ background: {pal['btn_bg']}; color: {pal['text']}; "
             f"border: 1px solid {pal['input_border']}; border-radius: 6px; padding: 0 11px; font-size: 12px; }}"
             f"QPushButton#appleSecondaryBtn:hover {{ background: {pal['btn_hover']}; }}"
+            f"QPushButton#appleSecondaryBtn[fetchModels=true] {{ padding: 0 6px; }}"
+            f"QPushButton#keyLink {{ background: transparent; color: {pal['accent']}; font-size: 12px; "
+            f"border: none; border-radius: 4px; padding: 2px 4px; }}"
+            f"QPushButton#keyLink:hover, QPushButton#keyLink:focus {{ background: {pal['accent_soft']}; }}"
             f"QPushButton#appleSecondaryBtn:disabled {{ color: {pal['text_sec']}; opacity: 0.5; }}"
             f"QFrame#appleSegTrack {{ background: {pal['seg_track']}; border-radius: 8px; border: none; }}"
             f"QPushButton#appleSegBtn {{ background: transparent; color: {pal['text']}; border: none; "
@@ -2374,7 +2476,7 @@ class SettingsWindow(QWidget):
                 self._show_feedback("自定义来源要填 Base URL。", error=True)
                 self._select_tab(2)
                 return
-            if not self.draft.keyEdit.text().strip() and not self.draft.stored_key():
+            if not self.draft.keyEdit.text().strip() and not self._stored_key(self.draft):
                 self._show_feedback("请先填写起草模型密钥，或切到「CLI Agent」。", error=True)
                 self._select_tab(2)
                 return
@@ -2382,9 +2484,10 @@ class SettingsWindow(QWidget):
                 self._show_feedback(f"{self.draft.table[draft_provider].name} 请先获取并选择模型。", error=True)
                 self._select_tab(2)
                 return
-        if use_jev_on and not self.jev.keyEdit.text().strip() and not self.jev.stored_key():
-            self._show_feedback("已开启「判断 · Jev」，请填写 Jev 密钥，或关闭开关。", error=True)
+        if use_jev_on and not self.jev.keyEdit.text().strip() and not self._stored_key(self.jev):
+            self._show_feedback("请填写所选来源的判断密钥，或关闭「判断 · Jev」。", error=True)
             self._select_tab(2)
+            self.jev.keyEdit.setFocus()
             return
         cdir = self.dirEdit.text().strip()
         if cdir == settings.default_collected_dir():
@@ -2393,13 +2496,13 @@ class SettingsWindow(QWidget):
             settings.save(
                 relationship,
                 self.contextBox.value(),
-                jev_provider_text=jev_provider,
-                jev_key_text=self.jev.keyEdit.text().strip() or None,
-                jev_model_text=self.jev.modelBox.currentText().strip(),
-                draft_provider_text=draft_provider,
-                llm_key_text=self.draft.keyEdit.text().strip() or None,
-                draft_model_text=self.draft.modelBox.currentText().strip(),
-                draft_base_url_text=base,
+                jev_provider_text=jev_provider if use_jev_on else None,
+                jev_key_text=self.jev.keyEdit.text().strip() if use_jev_on else None,
+                jev_model_text=self.jev.modelBox.currentText().strip() if use_jev_on else None,
+                draft_provider_text=draft_provider if conn_mode == "api" else None,
+                llm_key_text=self.draft.keyEdit.text().strip() if conn_mode == "api" else None,
+                draft_model_text=self.draft.modelBox.currentText().strip() if conn_mode == "api" else None,
+                draft_base_url_text=base if conn_mode == "api" else None,
                 reply_target_on=self.targetSwitch.isChecked(),
                 style_text=self.styleEdit.text().strip(),
                 thinking_on=self.thinkingSwitch.isChecked(),

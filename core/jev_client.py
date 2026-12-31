@@ -65,10 +65,12 @@ def _fail(exc: Exception, what: str) -> NoReturn:
     raise JevError(f"{head}: {hint or detail or type(exc).__name__}", status) from None
 
 
-def _api_key(env: str = JEV_ENV) -> str:
-    """两把 key 之一（JEV_API_KEY / LLM_API_KEY）。新名字空着就退回老名字，老用户不用重填。"""
-    key = ((os.environ.get(env) or "").strip()
-           or (os.environ.get(LEGACY.get(env, "")) or "").strip())
+def _api_key(env: str = JEV_ENV, provider: str = "openrouter") -> str:
+    """仅在来源匹配时兼容旧版环境变量。"""
+    legacy = LEGACY.get((env, provider))
+    key = (os.environ.get(env) or "").strip()
+    if not key and legacy:
+        key = (os.environ.get(legacy) or "").strip()
     if not key:
         raise JevError(
             f"{env} is not set. Export it in the environment; "
@@ -93,7 +95,7 @@ def ask(state: dict, questions: dict, timeout: float = 20,
     两条路返回的 dict 形状一模一样，429/529 都会退避重试。绝不打印或写出 key。
     """
     spec = JEV_PROVIDERS.get(provider) or JEV_PROVIDERS["openrouter"]
-    key = _api_key(JEV_ENV)  # 两家共用同一把 key，换来源不用重填
+    key = _api_key(JEV_ENV, provider)
     model = model or spec.default
     if provider == "typesafe":
         return _ask_typesafe(state, questions, key, model, timeout)

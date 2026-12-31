@@ -2,7 +2,7 @@
 """设置持久化。key 硬约束（docs/KICKOFF.md #6）：只进环境变量，绝不落文件；其余设置落 config.json。
 
 key 的持久化走 Windows 用户环境变量（注册表 HKCU\\Environment，跟 setx 写的是同一个地方）。
-全程只有两把：判断 JEV_API_KEY、起草 LLM_API_KEY，跟选哪家来源无关。
+判断 JEV_API_KEY、起草 LLM_API_KEY 各保留当前来源的一把密钥。
 读的时候先看进程环境，没有就直接读注册表——IDE 启动时把环境快照拿走了，之后再 Run 继承的还是旧环境，
 只靠 os.environ 会「保存了下次打开还是没有」。"""
 from __future__ import annotations
@@ -347,11 +347,8 @@ def cli_model() -> str:
 
 
 def use_jev() -> bool:
-    """是否启用独立的「判断 · Jev（可选）」情感判断与打分排序（API 与 CLI 模式均可自由开关）。"""
-    v = _read("use_jev")
-    if v is not None:
-        return bool(v)
-    return connection_mode() == "api" and has_jev_key()
+    """判断需要主动开启，电脑上有其他应用配置的密钥也不自动启用。"""
+    return bool(_read("use_jev", False))
 
 
 def default_companion_on() -> bool:
@@ -536,9 +533,9 @@ def _read_env(env_name: str) -> str:
     return v
 
 
-def _get_key(env_name: str) -> str:
-    """两把 key 之一。新名字空着就退回老版本按来源存的变量（下次保存会抄进新名字）。"""
-    return _read_env(env_name) or _read_env(LEGACY[env_name])
+def _get_key(env_name: str, provider: str) -> str:
+    legacy = LEGACY.get((env_name, provider))
+    return _read_env(env_name) or (_read_env(legacy) if legacy else "")
 
 
 def _set_key(env_name: str, value: str) -> None:
@@ -567,8 +564,7 @@ def _notify_env() -> None:
 
 
 def jev_key() -> str:
-    """判断那把 key，两家来源共用。"""
-    return _get_key(JEV_ENV)
+    return _get_key(JEV_ENV, jev_provider())
 
 
 def has_jev_key() -> bool:
@@ -576,8 +572,7 @@ def has_jev_key() -> bool:
 
 
 def llm_key() -> str:
-    """起草那把 key，所有语言模型来源共用。"""
-    return _get_key(LLM_ENV)
+    return _get_key(LLM_ENV, draft_provider())
 
 
 def has_llm_key() -> bool:
@@ -618,15 +613,6 @@ def save(relationship_text: str | None = None, context_n: int | None = None, *,
     data = _load_config()
     jev = jev_provider_text if jev_provider_text in JEV_PROVIDERS else jev_provider()
     draft = draft_provider_text if draft_provider_text in DRAFT_PROVIDERS else draft_provider()
-    # 没重填就把老变量里的值抄进新名字，迁移一次性做完（_get_key 已经退回读过老的了）
-    wrote_key = False
-    for env, typed in ((JEV_ENV, jev_key_text), (LLM_ENV, llm_key_text)):
-        value = typed or ("" if _read_env(env) else _get_key(env))
-        if value:
-            _set_key(env, value)
-            wrote_key = True
-    if wrote_key:
-        _notify_env()
     n = context() if context_n is None else max(3, min(30, int(context_n)))
     # 空串 = 清掉，None = 原样留着（读原始字段，别读补过默认值的那个）
     keep = lambda new, name: str(_read(name) or "") if new is None else str(new).strip()
@@ -679,3 +665,11 @@ def save(relationship_text: str | None = None, context_n: int | None = None, *,
     if lang is not None:
         data["lang"] = lang
     _write_config(data)
+    # 来源保存失败时不能把新密钥留给旧来源。其他偏好变更不复制或改写密钥。
+    wrote_key = False
+    for env, typed in ((JEV_ENV, jev_key_text), (LLM_ENV, llm_key_text)):
+        if typed and typed.strip():
+            _set_key(env, typed.strip())
+            wrote_key = True
+    if wrote_key:
+        _notify_env()

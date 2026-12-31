@@ -454,7 +454,7 @@ def test_qt_ui_v2_smoke():
 
     with tempfile.TemporaryDirectory() as tmp:
         cfg_path = os.path.join(tmp, "config.json")
-        with patch.object(settings, "_CONFIG", cfg_path):
+        with patch.object(settings, "_CONFIG", cfg_path), patch.object(settings, "_read_env", return_value=""):
             filled = []
             refreshed = []
             ov = Overlay(on_fill=filled.append, on_manual_refresh=refreshed.append)
@@ -544,14 +544,15 @@ def test_qt_ui_v2_smoke():
                 sw._switch_conn_mode("cli", user_action=False)
                 assert sw.cliAccBody.isVisible() and not sw.apiAccBody.isVisible()
                 assert sw.sharedThinkCard.isVisible()
-                assert sw.cliBadgeLbl.text() == "● 运行中" and sw.apiBadgeLbl.text() == "未启用"
+                assert sw.cliBadgeLbl.text() in ("检测中", "未安装", "待登录", "● 已登录")
+                assert sw.apiBadgeLbl.text() == "未启用"
                 sw._switch_conn_mode("api", user_action=False)
                 assert sw.apiAccBody.isVisible() and not sw.cliAccBody.isVisible()
                 assert sw.sharedThinkCard.isVisible()
-                assert sw.apiBadgeLbl.text() == "● 运行中" and sw.cliBadgeLbl.text() == "未启用"
+                assert sw.apiBadgeLbl.text() == "待填密钥" and sw.cliBadgeLbl.text() == "未启用"
                 sw.jevEnableSwitch.setChecked(True)
                 ov.app.processEvents()
-                assert sw.jevDetailWrap.isVisible() and sw.jevStateChip.text() == "● 已开启"
+                assert sw.jevDetailWrap.isVisible() and sw.jevStateChip.text() == "待填密钥"
                 sw.jevEnableSwitch.setChecked(False)
                 ov.app.processEvents()
                 assert not sw.jevDetailWrap.isVisible() and sw.jevStateChip.text() == "已关闭"

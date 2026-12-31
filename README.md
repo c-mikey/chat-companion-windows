@@ -71,7 +71,7 @@
 - **零 Hook 零注入**：仅通过 Windows Graphics Capture 截取自己可见的聊天窗口 + 离线 RapidOCR / Windows OCR，绝不 hook、不注入、不读数据库、不碰进程内存。
 - **模型接收的内容**。聊天文字在本机识别。开启伴聊后，相关对话内容会交给你配置的模型或 CLI 生成建议。启用朋友圈评论时，默认还会提供当前动态的裁剪图。可在「回复偏好」中关闭「朋友圈评论看图」，仅使用识别文字。通过 Codex CLI 传图时，Jev 会使用临时图片，并在调用结束后尝试删除。
 - **永远手动发送**：点击建议只粘贴进输入框，绝不自动按回车或替你发送。
-- **密钥绝不落盘**：`JEV_API_KEY` 与 `LLM_API_KEY` 仅存 Windows 注册表用户环境变量（`HKCU\Environment`）；个人配置 `config.json` 与口吻库 `persona.json` 均不进 Git。
+- **密钥存储**：`JEV_API_KEY` 与 `LLM_API_KEY` 保存在当前 Windows 用户的环境变量中，不随便携版 ZIP 携带；个人配置 `config.json` 与口吻库 `persona.json` 均不进 Git。
 - **原生体验与主题跟随**：保留 Windows 原生标题栏与系统托盘常驻，外观支持 **浅色 / 深色 / 跟随聊天窗** 自动切换。
 
 ---
@@ -82,7 +82,9 @@
 
 1. 在 Windows 10 1903 及以上版本或 Windows 11 上，打开 [最新版下载页](https://github.com/c-mikey/chat-companion-windows/releases/latest)，下载附件中以 `chat-companion-windows-v` 开头的 ZIP。
 2. 完整解压到可写目录，双击 `chat-companion-windows.exe`。保留同目录下的 `_internal` 文件夹，无需另装 Python。
-3. 打开微信等聊天软件，通过挂耳或系统托盘打开设置。要生成建议，请连接已登录的 CLI Agent 或配置模型 API Key。新会话的伴聊和同步默认关闭，按需单独开启。
+3. 打开微信等聊天软件。便携版不含密钥或 CLI 登录凭据。首次使用时，在「模型与 Agent」中登录自己的 CLI Agent，或填写自己的模型 API Key。当前 Windows 用户已有的密钥或 CLI 登录可以继续使用。新会话的伴聊和同步默认关闭，按需单独开启。
+
+如需使用「判断 · Jev」，请打开开关，选择来源后点击「创建密钥 ↗」。登录 [OpenRouter](https://openrouter.ai/settings/keys) 或 [TypeSafe](https://console.typesafe.ai/settings/keys) 创建密钥，复制并粘贴到「API 密钥」，再点击「保存设置」。切换来源时需重新填写对应的密钥。判断服务可能单独收费。
 
 升级前请从托盘退出旧版，备份并保留原目录的 `config.json` 和 `persona.json`（如有），将它们复制到新版本的可执行文件旁。
 

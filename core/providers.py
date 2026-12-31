@@ -4,8 +4,7 @@
 表里只有协议、地址和默认模型，**绝不出现 key**（KICKOFF 硬约束 #6）——
 key 一律由调用方从环境变量/注册表取了再传进来。协议具体怎么调见 core/llm.py。
 
-全程只有两把 key：判断一把 JEV_API_KEY、起草一把 LLM_API_KEY，跟选哪家来源无关，
-换来源就是换同一个槽里的值。
+判断和起草各保留一把密钥。换来源时应重新填写对应密钥。
 """
 from __future__ import annotations
 
@@ -21,13 +20,13 @@ TYPESAFE_BASE = "https://api.typesafe.ai"
 
 JEV_ENV = "JEV_API_KEY"    # 判断那把，不管选 OpenRouter 还是 TypeSafe
 LLM_ENV = "LLM_API_KEY"    # 起草那把，不管选哪家语言模型
-# 迁移：老版本按来源各存一个变量。新变量空着、老变量有值就先用老的（保存时抄进新的）
-LEGACY = {JEV_ENV: "OPENROUTER_API_KEY", LLM_ENV: "DEEPSEEK_API_KEY"}
+# 旧变量仅用于对应的服务，不能跟着来源切换发给其他平台。
+LEGACY = {(JEV_ENV, "openrouter"): "OPENROUTER_API_KEY", (LLM_ENV, "deepseek"): "DEEPSEEK_API_KEY"}
 
-_Jev = namedtuple("_Jev", "name default")
+_Jev = namedtuple("_Jev", "name default keys_url")
 JEV_PROVIDERS = {
-    "openrouter": _Jev("OpenRouter", "typesafe/jev-1.13"),
-    "typesafe": _Jev("TypeSafe 直连", "jev-latest"),
+    "openrouter": _Jev("OpenRouter", "typesafe/jev-1.13", "https://openrouter.ai/settings/keys"),
+    "typesafe": _Jev("TypeSafe 直连", "jev-latest", "https://console.typesafe.ai/settings/keys"),
 }
 
 # protocol ∈ {openai, anthropic, gemini}：决定 core/llm.py 用哪个官方 SDK

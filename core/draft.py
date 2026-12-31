@@ -288,7 +288,7 @@ def draft_candidates(messages: list, relationship: str, provider: str = "deepsee
                                    thinking=thinking, **opts)
     else:
         spec = DRAFT_PROVIDERS[provider]
-        key = _api_key(LLM_ENV)
+        key = _api_key(LLM_ENV, provider)
         # 群聊温度降至 0.78 抑制小模型胡言乱语/角色错位；单聊保持 1.0 自然有温度
         temp = 0.78 if is_group else 1.0
         call = lambda turns: chat(  # noqa: E731
@@ -362,7 +362,7 @@ def draft_moment_comments(
         )
     else:
         spec = DRAFT_PROVIDERS[provider]
-        key = _api_key(LLM_ENV)
+        key = _api_key(LLM_ENV, provider)
         # DeepSeek 官方文本接口不支持图片，提前跳过图片直接走 OCR 文本避免白打一次 400
         send_img = image_bytes if (image_bytes and provider != "deepseek") else None
         try:
